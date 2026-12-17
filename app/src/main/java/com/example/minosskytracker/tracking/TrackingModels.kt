@@ -96,7 +96,11 @@ data class TrackedObject(
     /** True when the box is a coasting prediction rather than a fresh observation. */
     val isPredicted: Boolean get() = status == TrackStatus.COASTING
 
-    /** Confirmed targets and coasting predictions are shown; tentative and lost are not. */
+    /** True when this track came from a labelled AI detection, not a Phase 2A motion region. */
+    val isAiTrack: Boolean
+        get() = classId != null && !label.isNullOrBlank()
+
+    /** Confirmed AI targets and coasting predictions are shown; tentative and lost are not. */
     val isDisplayable: Boolean
         get() = status == TrackStatus.CONFIRMED || status == TrackStatus.COASTING
 }

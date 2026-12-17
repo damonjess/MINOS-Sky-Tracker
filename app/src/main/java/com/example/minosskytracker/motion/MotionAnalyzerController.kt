@@ -415,12 +415,10 @@ class MotionAnalyzerController(context: Context) {
         }
 
         // Phase 2A motion regions that do not overlap a recognised AI track are reported
-        // separately as UNCLASSIFIED MOTION. They never enter the tracker.
-        val unclassified = if (currentAiStatus == AiStatus.ACTIVE) {
-            UnclassifiedMotionFilter.filter(result.detections, tracking.tracks)
-        } else {
-            emptyList()
-        }
+        // separately as UNCLASSIFIED MOTION. They never enter the tracker. This stays
+        // available while AI is loading or unavailable; diagnostics are hidden by default
+        // and shown only when the user turns on MOTION DIAGNOSTICS.
+        val unclassified = UnclassifiedMotionFilter.filter(result.detections, tracking.tracks)
 
         val processMs = (System.nanoTime() - startNs) / 1_000_000f
 

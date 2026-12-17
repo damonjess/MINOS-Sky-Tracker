@@ -63,17 +63,19 @@ import com.example.minosskytracker.motion.MotionAnalyzerController
 import com.example.minosskytracker.motion.MotionDetection
 import com.example.minosskytracker.motion.MotionSensitivity
 import com.example.minosskytracker.tracking.TargetLockOutcome
-import com.example.minosskytracker.tracking.TrackStatus
 import com.example.minosskytracker.tracking.TrackedObject
 import com.example.minosskytracker.ui.PreviewMapping
 import com.example.minosskytracker.ui.RETICLE_RADIUS_FRACTION
+import com.example.minosskytracker.ui.TrackOverlayStyle
 import com.example.minosskytracker.ui.computeReticleRadiusNorm
 import com.example.minosskytracker.ui.cropPreviewMapping
+import com.example.minosskytracker.ui.formatTrackOverlayLabel
+import com.example.minosskytracker.ui.overlayStyle
+import com.example.minosskytracker.ui.planCameraOverlays
 import com.example.minosskytracker.ui.theme.MINOSSkyTrackerTheme
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.hypot
-import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -87,6 +89,7 @@ private val MinosGreen = Color(0xFF67FF9A)
 private val MutedGreen = Color(0xFF82A990)
 private val WarningAmber = Color(0xFFFFC66D)
 private val HighlightGreen = Color(0xFFC7FFDB)
+private val DiagnosticCyan = Color(0xFF7FB6C9)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,6 +130,10 @@ fun MinosHomeScreen() {
 
     var systemMessage by remember {
         mutableStateOf<String?>(null)
+    }
+    // Phase 2A raw motion boxes are diagnostic only and hidden by default.
+    var showMotionDiagnostics by remember {
+        mutableStateOf(false)
     }
     var nowElapsed by remember {
         mutableLongStateOf(SystemClock.elapsedRealtime())
@@ -180,13 +187,16 @@ fun MinosHomeScreen() {
         else -> WarningAmber
     }
     val showLowConfidence = cameraActive && framesFresh && motion.lowConfidence
-    val visibleTracks = if (framesFresh) {
-        motion.tracks.filter { it.isDisplayable }
-    } else {
-        emptyList()
-    }
+    val overlayPlan = planCameraOverlays(
+        tracks = motion.tracks,
+        unclassifiedMotion = motion.unclassifiedMotion,
+        showMotionDiagnostics = showMotionDiagnostics
+    )
+    val visibleTracks = if (framesFresh) overlayPlan.aiTracks else emptyList()
     val unclassifiedMotion = if (framesFresh) motion.unclassifiedMotion else emptyList()
-    val targetCount = if (framesFresh) motion.confirmedTargetCount else 0
+    val diagnosticMotion = if (framesFresh) overlayPlan.diagnosticMotion else emptyList()
+    // TARGETS counts only the persistent AI tracks drawn on the preview and radar.
+    val targetCount = visibleTracks.size
     val selectedTrackId = motion.selectedTrackId
     val trackingLocked = selectedTrackId != null
     val displayFps = if (framesFresh) motion.fps else 0f
@@ -300,92 +310,14 @@ fun MinosHomeScreen() {
                 modifier = Modifier.fillMaxSize()
             )
 
-            Canvas(modifier = Modifier.fillMaxSize()) {
-
-                val gridColor = MinosGreen.copy(alpha = 0.10f)
-
-                for (i in 0..8) {
-                    val x = size.width * i / 8f
-                    val y = size.height * i / 8f
-
-                    drawLine(
-                        color = gridColor,
-                        start = Offset(x, 0f),
-                        end = Offset(x, size.height)
-                    )
-
-                    drawLine(
-                        color = gridColor,
-                        start = Offset(0f, y),
-                        end = Offset(size.width, y)
-                    )
-                }
-
-                // Diagnostic Phase 2A motion regions that are not recognised AI objects,
-                // then persistent AI object tracks mapped onto the centre-cropped preview.
-                if (framesFresh && (visibleTracks.isNotEmpty() || unclassifiedMotion.isNotEmpty())) {
-                    val preview = cropPreviewMapping(
-                        containerWidth = size.width,
-                        containerHeight = size.height,
-                        previewAspect = motion.frameAspect.coerceIn(0.2f, 5f)
-                    )
-                    for (motionRegion in unclassifiedMotion) {
-                        drawUnclassifiedMotionOverlay(motionRegion, preview, textMeasurer)
-                    }
-                    for (track in visibleTracks) {
-                        if (track.id != selectedTrackId) {
-                            drawTrackOverlay(track, false, preview, textMeasurer)
-                        }
-                    }
-                    for (track in visibleTracks) {
-                        if (track.id == selectedTrackId) {
-                            drawTrackOverlay(track, true, preview, textMeasurer)
-                        }
-                    }
-                }
-
-                val centre = Offset(
-                    size.width / 2f,
-                    size.height / 2f
-                )
-
-                val radius = size.minDimension * RETICLE_RADIUS_FRACTION
-
-                drawCircle(
-                    color = MinosGreen.copy(alpha = 0.7f),
-                    radius = radius,
-                    center = centre,
-                    style = Stroke(width = 1.5.dp.toPx())
-                )
-
-                drawLine(
-                    color = MinosGreen,
-                    start = Offset(centre.x - radius * 1.7f, centre.y),
-                    end = Offset(centre.x - radius * 0.35f, centre.y),
-                    strokeWidth = 1.dp.toPx()
-                )
-
-                drawLine(
-                    color = MinosGreen,
-                    start = Offset(centre.x + radius * 0.35f, centre.y),
-                    end = Offset(centre.x + radius * 1.7f, centre.y),
-                    strokeWidth = 1.dp.toPx()
-                )
-
-                drawLine(
-                    color = MinosGreen,
-                    start = Offset(centre.x, centre.y - radius * 1.7f),
-                    end = Offset(centre.x, centre.y - radius * 0.35f),
-                    strokeWidth = 1.dp.toPx()
-                )
-
-                drawLine(
-                    color = MinosGreen,
-                    start = Offset(centre.x, centre.y + radius * 0.35f),
-                    end = Offset(centre.x, centre.y + radius * 1.7f),
-                    strokeWidth = 1.dp.toPx()
-                )
-            }
+            PreviewOverlayLayer(
+                framesFresh = framesFresh,
+                tracks = visibleTracks,
+                diagnosticMotion = diagnosticMotion,
+                selectedTrackId = selectedTrackId,
+                frameAspect = motion.frameAspect,
+                modifier = Modifier.fillMaxSize()
+            )
 
             Column(
                 modifier = Modifier
@@ -514,10 +446,10 @@ fun MinosHomeScreen() {
                 )
             }
 
-            if (unclassifiedMotion.isNotEmpty()) {
+            if (showMotionDiagnostics && unclassifiedMotion.isNotEmpty()) {
                 Text(
                     text = String.format(Locale.US, "UNCLASSIFIED MOTION  %02d", unclassifiedMotion.size),
-                    color = WarningAmber,
+                    color = DiagnosticCyan,
                     fontSize = 8.sp,
                     modifier = Modifier.align(Alignment.BottomStart)
                 )
@@ -584,7 +516,7 @@ fun MinosHomeScreen() {
                 modifier = Modifier.weight(1f),
                 label = "MOTION",
                 value = String.format(Locale.US, "%.1f%%", displayMotion),
-                subValue = if (unclassifiedMotion.isNotEmpty()) {
+                subValue = if (showMotionDiagnostics && unclassifiedMotion.isNotEmpty()) {
                     String.format(Locale.US, "UNCLASS %02d", unclassifiedMotion.size)
                 } else {
                     null
@@ -624,6 +556,24 @@ fun MinosHomeScreen() {
                 systemMessage = "CALIBRATION NOT YET IMPLEMENTED"
             }
         }
+
+        ControlButton(
+            modifier = Modifier.fillMaxWidth(),
+            label = if (showMotionDiagnostics) {
+                "MOTION DIAGNOSTICS  •  ON"
+            } else {
+                "MOTION DIAGNOSTICS  •  OFF"
+            },
+            primary = false
+        ) {
+            showMotionDiagnostics = !showMotionDiagnostics
+        }
+
+        Text(
+            text = "PHASE 2A MOTION BOXES  •  DIAGNOSTIC ONLY",
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
 
         Text(
             text = "MOTION SENSITIVITY",
@@ -726,6 +676,133 @@ fun MinosHomeScreen() {
 private fun formatTrackId(id: Long): String = String.format(Locale.US, "%02d", id)
 
 /**
+ * Preview overlay layer: grid, persistent AI track boxes, optional Phase 2A motion
+ * diagnostics, and the centre reticle. Drawn over the CameraX preview.
+ */
+@Composable
+fun PreviewOverlayLayer(
+    framesFresh: Boolean,
+    tracks: List<TrackedObject>,
+    diagnosticMotion: List<MotionDetection>,
+    selectedTrackId: Long?,
+    frameAspect: Float,
+    modifier: Modifier = Modifier
+) {
+    val textMeasurer = rememberTextMeasurer()
+    Canvas(modifier = modifier) {
+        drawPreviewOverlay(
+            framesFresh = framesFresh,
+            tracks = tracks,
+            diagnosticMotion = diagnosticMotion,
+            selectedTrackId = selectedTrackId,
+            frameAspect = frameAspect,
+            textMeasurer = textMeasurer
+        )
+    }
+}
+
+/** Draws the full preview overlay layer into any [DrawScope]. */
+fun DrawScope.drawPreviewOverlay(
+    framesFresh: Boolean,
+    tracks: List<TrackedObject>,
+    diagnosticMotion: List<MotionDetection>,
+    selectedTrackId: Long?,
+    frameAspect: Float,
+    textMeasurer: TextMeasurer
+) {
+    val gridColor = MinosGreen.copy(alpha = 0.10f)
+
+    for (i in 0..8) {
+        val x = size.width * i / 8f
+        val y = size.height * i / 8f
+
+        drawLine(
+            color = gridColor,
+            start = Offset(x, 0f),
+            end = Offset(x, size.height)
+        )
+
+        drawLine(
+            color = gridColor,
+            start = Offset(0f, y),
+            end = Offset(size.width, y)
+        )
+    }
+
+    // Persistent AI object tracks mapped onto the centre-cropped preview.
+    // Phase 2A motion diagnostics are drawn first and only when enabled.
+    if (framesFresh && (tracks.isNotEmpty() || diagnosticMotion.isNotEmpty())) {
+        val preview = cropPreviewMapping(
+            containerWidth = size.width,
+            containerHeight = size.height,
+            previewAspect = frameAspect.coerceIn(0.2f, 5f)
+        )
+        for (motionRegion in diagnosticMotion) {
+            drawMotionDiagnosticOverlay(motionRegion, preview, textMeasurer)
+        }
+        for (track in tracks) {
+            if (track.id != selectedTrackId) {
+                drawTrackOverlay(track, false, preview, textMeasurer)
+            }
+        }
+        for (track in tracks) {
+            if (track.id == selectedTrackId) {
+                drawTrackOverlay(track, true, preview, textMeasurer)
+            }
+        }
+    }
+
+    val centre = Offset(
+        size.width / 2f,
+        size.height / 2f
+    )
+
+    val radius = size.minDimension * RETICLE_RADIUS_FRACTION
+
+    drawCircle(
+        color = MinosGreen.copy(alpha = 0.7f),
+        radius = radius,
+        center = centre,
+        style = Stroke(width = 1.5.dp.toPx())
+    )
+
+    drawLine(
+        color = MinosGreen,
+        start = Offset(centre.x - radius * 1.7f, centre.y),
+        end = Offset(centre.x - radius * 0.35f, centre.y),
+        strokeWidth = 1.dp.toPx()
+    )
+
+    drawLine(
+        color = MinosGreen,
+        start = Offset(centre.x + radius * 0.35f, centre.y),
+        end = Offset(centre.x + radius * 1.7f, centre.y),
+        strokeWidth = 1.dp.toPx()
+    )
+
+    drawLine(
+        color = MinosGreen,
+        start = Offset(centre.x, centre.y - radius * 1.7f),
+        end = Offset(centre.x, centre.y - radius * 0.35f),
+        strokeWidth = 1.dp.toPx()
+    )
+
+    drawLine(
+        color = MinosGreen,
+        start = Offset(centre.x, centre.y + radius * 0.35f),
+        end = Offset(centre.x, centre.y + radius * 1.7f),
+        strokeWidth = 1.dp.toPx()
+    )
+}
+
+/** Single source of truth for AI track overlay colours. */
+private fun TrackOverlayStyle.overlayColor(): Color = when (this) {
+    TrackOverlayStyle.AI_CONFIRMED_SELECTED -> HighlightGreen
+    TrackOverlayStyle.AI_CONFIRMED -> MinosGreen
+    TrackOverlayStyle.AI_COASTING_PRED -> WarningAmber
+}
+
+/**
  * Draw one persistent track on the camera panel.
  * CONFIRMED: solid green box, centre dot and observed trail.
  * COASTING: amber dashed box and centre cross, to show a predicted position.
@@ -737,12 +814,9 @@ private fun DrawScope.drawTrackOverlay(
     preview: PreviewMapping,
     textMeasurer: TextMeasurer
 ) {
-    val confirmed = track.status == TrackStatus.CONFIRMED
-    val baseColor = when {
-        confirmed && selected -> HighlightGreen
-        confirmed -> MinosGreen
-        else -> WarningAmber
-    }
+    val style = overlayStyle(track, selected) ?: return
+    val confirmed = style != TrackOverlayStyle.AI_COASTING_PRED
+    val baseColor = style.overlayColor()
     val left = preview.offsetX + (track.centerX - track.widthNorm / 2f) * preview.width
     val top = preview.offsetY + (track.centerY - track.heightNorm / 2f) * preview.height
     val boxW = track.widthNorm * preview.width
@@ -847,21 +921,20 @@ private fun DrawScope.drawTrackOverlay(
         )
     }
 
-    val label = buildString {
-        if (selected) append("LOCK ")
-        append('T').append(formatTrackId(track.id))
-        val objectLabel = track.label
-        if (!objectLabel.isNullOrBlank()) {
-            append(' ').append(objectLabel)
-            append(' ').append(String.format(Locale.US, "%d%%", (track.confidence * 100f).roundToInt()))
-        }
-        if (!confirmed) append(" PRED")
-    }
-    drawTrackLabel(label, baseColor, left, top, textMeasurer)
+    drawTrackLabel(
+        formatTrackOverlayLabel(track, selected),
+        baseColor,
+        left,
+        top,
+        textMeasurer
+    )
 }
 
-/** Draw a Phase 2A motion region that is not a recognised AI object. */
-private fun DrawScope.drawUnclassifiedMotionOverlay(
+/**
+ * Draw one Phase 2A diagnostic motion region. This is not an AI target and is only
+ * called when the MOTION DIAGNOSTICS toggle is ON.
+ */
+private fun DrawScope.drawMotionDiagnosticOverlay(
     detection: MotionDetection,
     preview: PreviewMapping,
     textMeasurer: TextMeasurer
@@ -871,14 +944,15 @@ private fun DrawScope.drawUnclassifiedMotionOverlay(
     val boxW = detection.widthNorm * preview.width
     val boxH = detection.heightNorm * preview.height
     if (left + boxW < 0f || top + boxH < 0f || left > size.width || top > size.height) return
-    val color = WarningAmber.copy(alpha = 0.55f)
+    // Diagnostic cyan (not AI green, not PRED amber), dotted outline, no target ID.
+    val color = DiagnosticCyan.copy(alpha = 0.70f)
     drawRect(
         color = color,
         topLeft = Offset(left, top),
         size = Size(boxW, boxH),
         style = Stroke(
             width = 1.dp.toPx(),
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()), 0f)
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()), 0f)
         )
     )
     drawTrackLabel("UNCLASSIFIED MOTION", color, left, top, textMeasurer)
@@ -933,12 +1007,9 @@ private fun DrawScope.drawRadarTrack(
     radius: Float,
     textMeasurer: TextMeasurer
 ) {
-    val confirmed = track.status == TrackStatus.CONFIRMED
-    val baseColor = when {
-        confirmed && selected -> HighlightGreen
-        confirmed -> MinosGreen
-        else -> WarningAmber
-    }
+    val style = overlayStyle(track, selected) ?: return
+    val confirmed = style != TrackOverlayStyle.AI_COASTING_PRED
+    val baseColor = style.overlayColor()
     val maxRadius = radius * 0.92f
     var dx = (track.centerX - 0.5f) * 2f * maxRadius
     var dy = (track.centerY - 0.5f) * 2f * maxRadius
@@ -1005,12 +1076,7 @@ private fun DrawScope.drawRadarTrack(
         )
     }
 
-    val label = buildString {
-        if (selected) append("LOCK ")
-        append('T').append(formatTrackId(track.id))
-        val objectLabel = track.label
-        if (!objectLabel.isNullOrBlank()) append(' ').append(objectLabel)
-    }
+    val label = formatTrackOverlayLabel(track, selected, includeConfidence = false)
     val layout = textMeasurer.measure(
         text = AnnotatedString(label),
         style = TextStyle(color = color, fontSize = 7.sp, fontWeight = FontWeight.Bold)

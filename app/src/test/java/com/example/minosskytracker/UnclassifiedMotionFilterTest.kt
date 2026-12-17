@@ -37,7 +37,9 @@ class UnclassifiedMotionFilterTest {
         cx: Float = 0.50f,
         cy: Float = 0.50f,
         w: Float = 0.40f,
-        h: Float = 0.40f
+        h: Float = 0.40f,
+        classId: Int? = 2,
+        label: String? = "CAR"
     ) = TrackedObject(
         id = id,
         status = status,
@@ -56,8 +58,8 @@ class UnclassifiedMotionFilterTest {
         missedObservations = 0,
         consecutiveMissed = 0,
         confidence = 0.8f,
-        classId = 2,
-        label = "CAR",
+        classId = classId,
+        label = label,
         trail = emptyList(),
         lastObservedCenterX = cx,
         lastObservedCenterY = cy,
@@ -110,6 +112,25 @@ class UnclassifiedMotionFilterTest {
         val motions = (1L..12L).map { motion(it, 0.05f, 0.05f, 0.02f, 0.02f) }
         val result = UnclassifiedMotionFilter.filter(motions, emptyList())
         assertEquals(UnclassifiedMotionFilter.MAX_REGIONS, result.size)
+    }
+
+    @Test
+    fun motionRegionsRemainAvailableWithoutAiTracks() {
+        // AI loading or unavailable: tracker has no tracks, diagnostics still get regions.
+        val result = UnclassifiedMotionFilter.filter(listOf(motion(1, 0.30f, 0.30f)), emptyList())
+        assertEquals(1, result.size)
+        assertEquals(1L, result.single().id)
+    }
+
+    @Test
+    fun motionOnlyDisplayableTrackDoesNotSuppressMotion() {
+        // A legacy motion-only track has no AI class; it must not hide diagnostic motion.
+        val result = UnclassifiedMotionFilter.filter(
+            listOf(motion(1, 0.50f, 0.50f)),
+            listOf(track(10, TrackStatus.CONFIRMED, classId = null, label = null))
+        )
+        assertEquals(1, result.size)
+        assertEquals(1L, result.single().id)
     }
 
     @Test
