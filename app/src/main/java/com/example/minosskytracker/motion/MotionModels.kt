@@ -1,0 +1,82 @@
+package com.example.minosskytracker.motion
+
+/** Sensitivity presets that directly change the detection threshold and minimum region area. */
+enum class MotionSensitivity(
+    val label: String,
+    val threshold: Int,
+    val minAreaPx: Int
+) {
+    LOW("LOW", 34, 110),
+    MEDIUM("MEDIUM", 22, 50),
+    HIGH("HIGH", 13, 20)
+}
+
+/** One upright, downscaled grayscale frame produced from a CameraX ImageProxy. */
+data class GrayFrame(
+    val luma: IntArray,
+    val width: Int,
+    val height: Int
+)
+
+/**
+ * One moving region detected in a camera frame.
+ * All coordinates are normalised to the upright analysis frame (0..1) so the UI can
+ * map them onto the camera preview and the camera-relative radar panel.
+ */
+data class MotionDetection(
+    val id: Long,
+    val centerX: Float,
+    val centerY: Float,
+    val widthNorm: Float,
+    val heightNorm: Float,
+    val areaPx: Int,
+    /** Mean absolute luma difference over the region, 0..255. */
+    val motionMagnitude: Float,
+    /** 0 = right, 90 = down in screen coordinates. Null when the direction is unclear. */
+    val directionDegrees: Float?,
+    /** Quality score 0..1. */
+    val confidence: Float,
+    val timestampMs: Long,
+    /** False when camera stabilisation confidence is poor or camera shake is excessive. */
+    val reliable: Boolean
+)
+
+/** Result of analysing one frame. */
+data class MotionFrameResult(
+    val detections: List<MotionDetection> = emptyList(),
+    val motionLevelPercent: Float = 0f,
+    val stabilizationConfidence: Float = 0f,
+    val stabilizationReliable: Boolean = false,
+    val excessiveMotion: Boolean = false,
+    val lightingDisturbance: Boolean = false,
+    val lowConfidence: Boolean = true,
+    val thresholdUsed: Int = 0,
+    val noiseFloor: Int = 0,
+    val appliedShiftX: Float = 0f,
+    val appliedShiftY: Float = 0f,
+    val shiftApplied: Boolean = false,
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0
+)
+
+/** State shown by the existing MINOS interface. */
+data class MotionUiState(
+    val detections: List<MotionDetection> = emptyList(),
+    val fps: Float = 0f,
+    val avgProcessMs: Float = 0f,
+    val targetIntervalMs: Long = 80L,
+    val motionLevelPercent: Float = 0f,
+    val stabilizationConfidence: Float = 0f,
+    val imageReliable: Boolean = false,
+    val lowConfidence: Boolean = false,
+    val excessiveMotion: Boolean = false,
+    val hasFrame: Boolean = false,
+    val lastFrameElapsedMs: Long = 0L,
+    val frameAspect: Float = 0.75f,
+    val cameraActive: Boolean = false,
+    val cameraError: String? = null,
+    val sensitivity: MotionSensitivity = MotionSensitivity.MEDIUM,
+    val analyzedFrames: Long = 0L,
+    val appliedShiftX: Float = 0f,
+    val appliedShiftY: Float = 0f
+)

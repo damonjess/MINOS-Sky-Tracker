@@ -3,6 +3,8 @@ package com.example.minosskytracker
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -10,9 +12,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.SessionConfig
 import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
 import androidx.compose.foundation.Canvas
@@ -29,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -38,11 +44,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.minosskytracker.motion.MotionAnalyzerController
+import com.example.minosskytracker.motion.MotionSensitivity
 import com.example.minosskytracker.ui.theme.MINOSSkyTrackerTheme
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 private val Background = Color(0xFF050B09)
 private val Panel = Color(0xFF0B1511)
@@ -66,9 +79,66 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MinosHomeScreen() {
-    var systemMessage by remember {
-        mutableStateOf("SYSTEM READY  •  CAMERA NOT CONNECTED")
+    val controller = remember { MotionAnalyzerController() }
+
+    DisposableEffect(Unit) {
+        onDispose { controller.shutdown() }
     }
+
+    val motion by controller.uiState.collectAsStateWithLifecycle()
+    val sensitivity by controller.sensitivity.collectAsStateWithLifecycle()
+
+    var systemMessage by remember {
+        mutableStateOf<String?>(null)
+    }
+    var nowElapsed by remember {
+        mutableLongStateOf(SystemClock.elapsedRealtime())
+    }
+
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            nowElapsed = SystemClock.elapsedRealtime()
+            delay(500L)
+        }
+    }
+
+    LaunchedEffect(systemMessage) {
+        if (systemMessage != null) {
+            delay(3500L)
+            systemMessage = null
+        }
+    }
+
+    val framesFresh = motion.hasFrame &&
+        motion.lastFrameElapsedMs > 0L &&
+        nowElapsed - motion.lastFrameElapsedMs < 1500L
+    val cameraActive = motion.cameraActive && motion.cameraError == null
+    val cameraErrorText = motion.cameraError
+
+    val baseStatus = when {
+        cameraErrorText != null ->
+            "CAMERA ERROR  •  ${cameraErrorText.uppercase(Locale.US)}"
+
+        cameraActive && framesFresh -> buildString {
+            append("CAMERA ACTIVE  •  ANALYSING")
+            if (motion.lowConfidence) append("  •  LOW CONFIDENCE")
+        }
+
+        cameraActive -> "CAMERA ACTIVE  •  STARTING ANALYSIS"
+        else -> "SYSTEM READY  •  CAMERA NOT CONNECTED"
+    }
+    val statusText = systemMessage ?: baseStatus
+    val statusColor = when {
+        systemMessage != null -> WarningAmber
+        motion.cameraError != null -> WarningAmber
+        cameraActive && (!framesFresh || motion.lowConfidence) -> WarningAmber
+        cameraActive -> MinosGreen
+        else -> WarningAmber
+    }
+    val showLowConfidence = cameraActive && framesFresh && motion.lowConfidence
+    val currentDetections = if (framesFresh) motion.detections else emptyList()
+    val displayFps = if (framesFresh) motion.fps else 0f
+    val displayMotion = if (framesFresh) motion.motionLevelPercent else 0f
 
     Column(
         modifier = Modifier
@@ -131,13 +201,13 @@ fun MinosHomeScreen() {
                 modifier = Modifier
                     .size(8.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(WarningAmber)
+                    .background(statusColor)
             )
 
             Spacer(modifier = Modifier.width(9.dp))
 
             Text(
-                text = systemMessage,
+                text = statusText,
                 color = MutedGreen,
                 fontSize = 10.sp,
                 letterSpacing = 0.6.sp
@@ -156,6 +226,7 @@ fun MinosHomeScreen() {
                 .border(1.dp, BorderGreen, RoundedCornerShape(10.dp))
         ) {
             CameraPermissionPreview(
+                controller = controller,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -178,6 +249,64 @@ fun MinosHomeScreen() {
                         start = Offset(0f, y),
                         end = Offset(size.width, y)
                     )
+                }
+
+                // Detection bounding boxes mapped onto the centre-cropped preview.
+                if (framesFresh) {
+                    val aspect = motion.frameAspect.coerceIn(0.2f, 5f)
+                    val containerAspect = size.width / size.height
+                    val dispW: Float
+                    val dispH: Float
+                    if (containerAspect > aspect) {
+                        dispH = size.height
+                        dispW = size.height * aspect
+                    } else {
+                        dispW = size.width
+                        dispH = size.width / aspect
+                    }
+                    val offX = (size.width - dispW) / 2f
+                    val offY = (size.height - dispH) / 2f
+
+                    for (det in currentDetections) {
+                        val left = offX + (det.centerX - det.widthNorm / 2f) * dispW
+                        val top = offY + (det.centerY - det.heightNorm / 2f) * dispH
+                        val boxW = det.widthNorm * dispW
+                        val boxH = det.heightNorm * dispH
+                        val baseColor = if (det.reliable) MinosGreen else WarningAmber
+                        val alpha = (0.45f + 0.55f * det.confidence).coerceIn(0.45f, 1f)
+                        val boxColor = baseColor.copy(alpha = alpha)
+
+                        drawRect(
+                            color = boxColor,
+                            topLeft = Offset(left, top),
+                            size = Size(boxW, boxH),
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+
+                        val cx = offX + det.centerX * dispW
+                        val cy = offY + det.centerY * dispH
+                        drawCircle(
+                            color = boxColor,
+                            radius = 2.dp.toPx(),
+                            center = Offset(cx, cy)
+                        )
+
+                        val direction = det.directionDegrees
+                        if (direction != null) {
+                            val len = (8.dp.toPx() + minOf(boxW, boxH) * 0.3f)
+                                .coerceAtMost(22.dp.toPx())
+                            val rad = Math.toRadians(direction.toDouble())
+                            drawLine(
+                                color = boxColor,
+                                start = Offset(cx, cy),
+                                end = Offset(
+                                    cx + cos(rad).toFloat() * len,
+                                    cy + sin(rad).toFloat() * len
+                                ),
+                                strokeWidth = 1.2.dp.toPx()
+                            )
+                        }
+                    }
                 }
 
                 val centre = Offset(
@@ -224,13 +353,24 @@ fun MinosHomeScreen() {
             }
 
             Text(
-                text = "CAMERA  /  NO SIGNAL",
-                color = MinosGreen,
+                text = if (cameraActive) "CAMERA  /  ACTIVE" else "CAMERA  /  NO SIGNAL",
+                color = if (cameraActive) MinosGreen else WarningAmber,
                 fontSize = 10.sp,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
             )
+
+            if (showLowConfidence) {
+                Text(
+                    text = "LOW CONFIDENCE",
+                    color = WarningAmber,
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                )
+            }
 
             Text(
                 text = "RETICLE  /  CENTRE LOCK",
@@ -252,7 +392,7 @@ fun MinosHomeScreen() {
         }
 
         // RADAR SECTION
-        SectionTitle("02  /  MOTION TRACKING", "RADAR")
+        SectionTitle("02  /  MOTION TRACKING", "CAMERA VIEW")
 
         Box(
             modifier = Modifier
@@ -295,19 +435,50 @@ fun MinosHomeScreen() {
                     end = Offset(centre.x, centre.y + radius)
                 )
 
-                // Illustrative sweep line
-                val angle = -0.9f
-                val end = Offset(
-                    centre.x + cos(angle) * radius,
-                    centre.y + sin(angle) * radius
-                )
+                // Camera-relative detections only. No invented targets.
+                val maxRadius = radius * 0.92f
+                for (det in currentDetections) {
+                    var dx = (det.centerX - 0.5f) * 2f * maxRadius
+                    var dy = (det.centerY - 0.5f) * 2f * maxRadius
+                    val dist = hypot(dx, dy)
+                    if (dist > maxRadius && dist > 0f) {
+                        val scale = maxRadius / dist
+                        dx *= scale
+                        dy *= scale
+                    }
+                    val pos = Offset(centre.x + dx, centre.y + dy)
+                    val baseColor = if (det.reliable) MinosGreen else WarningAmber
+                    val alpha = (0.45f + 0.55f * det.confidence).coerceIn(0.45f, 1f)
+                    val blipRadius = (2.5.dp.toPx() + (det.widthNorm + det.heightNorm) * radius * 0.6f)
+                        .coerceIn(3.dp.toPx(), 7.dp.toPx())
 
-                drawLine(
-                    color = MinosGreen.copy(alpha = 0.8f),
-                    start = centre,
-                    end = end,
-                    strokeWidth = 2.dp.toPx()
-                )
+                    drawCircle(
+                        color = baseColor.copy(alpha = alpha * 0.25f),
+                        radius = blipRadius,
+                        center = pos
+                    )
+                    drawCircle(
+                        color = baseColor.copy(alpha = alpha),
+                        radius = blipRadius,
+                        center = pos,
+                        style = Stroke(width = 1.2.dp.toPx())
+                    )
+
+                    val direction = det.directionDegrees
+                    if (direction != null) {
+                        val len = 8.dp.toPx()
+                        val rad = Math.toRadians(direction.toDouble())
+                        drawLine(
+                            color = baseColor.copy(alpha = alpha),
+                            start = pos,
+                            end = Offset(
+                                pos.x + cos(rad).toFloat() * len,
+                                pos.y + sin(rad).toFloat() * len
+                            ),
+                            strokeWidth = 1.dp.toPx()
+                        )
+                    }
+                }
 
                 drawCircle(
                     color = MinosGreen,
@@ -317,14 +488,23 @@ fun MinosHomeScreen() {
             }
 
             Text(
-                text = "SCANNING AREA",
+                text = "CAMERA-RELATIVE  •  NOT RADAR",
                 color = MutedGreen,
                 fontSize = 9.sp,
                 modifier = Modifier.align(Alignment.TopStart)
             )
 
+            if (showLowConfidence) {
+                Text(
+                    text = "LOW CONFIDENCE",
+                    color = WarningAmber,
+                    fontSize = 8.sp,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                )
+            }
+
             Text(
-                text = "0 TARGETS",
+                text = String.format(Locale.US, "%02d TARGETS", currentDetections.size),
                 color = MinosGreen,
                 fontSize = 9.sp,
                 modifier = Modifier.align(Alignment.BottomEnd)
@@ -341,7 +521,7 @@ fun MinosHomeScreen() {
             StatTile(
                 modifier = Modifier.weight(1f),
                 label = "TARGETS",
-                value = "00"
+                value = String.format(Locale.US, "%02d", currentDetections.size)
             )
 
             StatTile(
@@ -357,6 +537,23 @@ fun MinosHomeScreen() {
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StatTile(
+                modifier = Modifier.weight(1f),
+                label = "FPS",
+                value = String.format(Locale.US, "%.1f", displayFps)
+            )
+
+            StatTile(
+                modifier = Modifier.weight(1f),
+                label = "MOTION",
+                value = String.format(Locale.US, "%.1f%%", displayMotion)
+            )
+        }
+
         // CONTROLS
         SectionTitle("04  /  OPERATIONS", "CONTROLS")
 
@@ -369,7 +566,8 @@ fun MinosHomeScreen() {
                 label = "CAPTURE TARGET",
                 primary = true
             ) {
-                systemMessage = "CAMERA REQUIRED  •  SENSOR NOT CONNECTED"
+                systemMessage =
+                    "TARGET LOCK NOT AVAILABLE  •  PERSISTENT TRACKING IS PHASE 2B"
             }
 
             ControlButton(
@@ -377,9 +575,41 @@ fun MinosHomeScreen() {
                 label = "CALIBRATE",
                 primary = false
             ) {
-                systemMessage = "CALIBRATION PENDING  •  CAMERA REQUIRED"
+                systemMessage = "CALIBRATION NOT YET IMPLEMENTED"
             }
         }
+
+        Text(
+            text = "MOTION SENSITIVITY",
+            color = MutedGreen,
+            fontSize = 9.sp,
+            letterSpacing = 1.sp
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            for (level in MotionSensitivity.entries) {
+                SensitivityButton(
+                    modifier = Modifier.weight(1f),
+                    label = level.label,
+                    selected = sensitivity == level
+                ) {
+                    controller.setSensitivity(level)
+                }
+            }
+        }
+
+        Text(
+            text = when (sensitivity) {
+                MotionSensitivity.LOW -> "SUPPRESSES MINOR MOTION AND NOISE"
+                MotionSensitivity.MEDIUM -> "BALANCED DETECTION"
+                MotionSensitivity.HIGH -> "DETECTS SMALL MOTION  •  MORE FALSE POSITIVES"
+            },
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
 
         Text(
             text = "MINOS  •  LOCAL OPTICAL PROCESSING  •  BUILD 0.1",
@@ -479,7 +709,38 @@ fun ControlButton(
 }
 
 @Composable
+fun SensitivityButton(
+    modifier: Modifier = Modifier,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Color(0xFF16452A) else Panel)
+            .border(
+                1.dp,
+                if (selected) MinosGreen else BorderGreen,
+                RoundedCornerShape(8.dp)
+            )
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) MinosGreen else MutedGreen,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            letterSpacing = 0.5.sp
+        )
+    }
+}
+
+@Composable
 fun CameraPermissionPreview(
+    controller: MotionAnalyzerController,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -501,7 +762,7 @@ fun CameraPermissionPreview(
         }
 
     if (hasPermission) {
-        CameraFeed(modifier)
+        CameraFeed(controller, modifier)
     } else {
         Box(
             modifier = modifier
@@ -543,6 +804,7 @@ fun CameraPermissionPreview(
 
 @Composable
 fun CameraFeed(
+    controller: MotionAnalyzerController,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -560,6 +822,7 @@ fun CameraFeed(
 
         var cameraProvider: ProcessCameraProvider? = null
         var sessionConfig: SessionConfig? = null
+        var analysis: ImageAnalysis? = null
 
         try {
             cameraProvider =
@@ -567,7 +830,14 @@ fun CameraFeed(
                     context.applicationContext
                 )
 
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .build()
+            val displayRotation = context.display?.rotation ?: Surface.ROTATION_0
+
             val preview = Preview.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .setTargetRotation(displayRotation)
                 .build()
                 .apply {
                     setSurfaceProvider { request ->
@@ -575,7 +845,16 @@ fun CameraFeed(
                     }
                 }
 
-            val session = SessionConfig(preview)
+            val imageAnalysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .setTargetRotation(displayRotation)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                .build()
+            analysis = imageAnalysis
+            controller.attach(imageAnalysis)
+
+            val session = SessionConfig(preview, imageAnalysis)
             sessionConfig = session
 
             cameraProvider.bindToLifecycle(
@@ -583,6 +862,7 @@ fun CameraFeed(
                 CameraSelector.DEFAULT_BACK_CAMERA,
                 session
             )
+            controller.onCameraActive()
 
             // Keep the camera running while this screen is active.
             awaitCancellation()
@@ -591,16 +871,22 @@ fun CameraFeed(
             throw cancelled
 
         } catch (error: Exception) {
-            cameraError =
-                error.localizedMessage ?: "Camera unavailable"
+            val message = error.localizedMessage ?: "Camera unavailable"
+            cameraError = message
+            controller.onCameraError(message)
 
         } finally {
             val provider = cameraProvider
             val session = sessionConfig
+            val imageAnalysis = analysis
 
+            if (imageAnalysis != null) {
+                controller.detach(imageAnalysis)
+            }
             if (provider != null && session != null) {
                 provider.unbind(session)
             }
+            controller.onCameraStopped()
         }
     }
 
