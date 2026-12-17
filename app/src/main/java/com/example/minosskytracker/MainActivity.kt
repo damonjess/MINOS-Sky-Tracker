@@ -367,7 +367,24 @@ fun MinosHomeScreen() {
             )
         }
 
-        // CAMERA ZOOM CONTROLS (directly below the live camera viewer)
+        // TARGET ACTION (directly below the live camera viewer)
+        TargetActionButton(
+            selectedTrackId = selectedTrackId,
+            onClick = {
+                when (val outcome = controller.captureOrReleaseTarget(reticleRadiusNorm)) {
+                    is TargetLockOutcome.Locked ->
+                        systemMessage = "TARGET LOCKED  •  TRACK ${formatTrackId(outcome.trackId)}"
+
+                    is TargetLockOutcome.Released ->
+                        systemMessage = "TARGET LOCK RELEASED  •  TRACK ${formatTrackId(outcome.trackId)}"
+
+                    TargetLockOutcome.NoTarget ->
+                        systemMessage = "NO CONFIRMED TARGET NEAR RETICLE"
+                }
+            }
+        )
+
+        // CAMERA ZOOM CONTROLS (directly below the target action)
         CameraZoomControls(
             zoom = zoom,
             onZoomOut = { zoomController.zoomOut() },
@@ -536,34 +553,12 @@ fun MinosHomeScreen() {
         // CONTROLS
         SectionTitle("04  /  OPERATIONS", "CONTROLS")
 
-        Row(
+        ControlButton(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            label = "CALIBRATE",
+            primary = false
         ) {
-            ControlButton(
-                modifier = Modifier.weight(1f),
-                label = if (trackingLocked) "RELEASE TARGET" else "CAPTURE TARGET",
-                primary = true
-            ) {
-                when (val outcome = controller.captureOrReleaseTarget(reticleRadiusNorm)) {
-                    is TargetLockOutcome.Locked ->
-                        systemMessage = "TARGET LOCKED  •  TRACK ${formatTrackId(outcome.trackId)}"
-
-                    is TargetLockOutcome.Released ->
-                        systemMessage = "TARGET LOCK RELEASED  •  TRACK ${formatTrackId(outcome.trackId)}"
-
-                    TargetLockOutcome.NoTarget ->
-                        systemMessage = "NO CONFIRMED TARGET NEAR RETICLE"
-                }
-            }
-
-            ControlButton(
-                modifier = Modifier.weight(1f),
-                label = "CALIBRATE",
-                primary = false
-            ) {
-                systemMessage = "CALIBRATION NOT YET IMPLEMENTED"
-            }
+            systemMessage = "CALIBRATION NOT YET IMPLEMENTED"
         }
 
         ControlButton(
@@ -1059,6 +1054,44 @@ private fun DrawScope.drawRadarTrack(
         size = Size(labelW, labelH)
     )
     drawText(layout, topLeft = Offset(labelX + pad, labelY + pad))
+}
+
+/**
+ * Existing target lock action placed directly under the live camera viewer.
+ * Styled bright green when a capture is available, amber when releasing a lock.
+ */
+@Composable
+private fun TargetActionButton(
+    selectedTrackId: Long?,
+    onClick: () -> Unit
+) {
+    val locked = selectedTrackId != null
+    val buttonColor = if (locked) Color(0xFF2A2010) else Color(0xFF16452A)
+    val borderColor = if (locked) WarningAmber else MinosGreen
+    val textColor = if (locked) WarningAmber else MinosGreen
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(buttonColor)
+            .border(1.5.dp, borderColor, RoundedCornerShape(8.dp))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = if (locked) {
+                "RELEASE TARGET  •  ID ${formatTrackId(selectedTrackId)}"
+            } else {
+                "CAPTURE TARGET"
+            },
+            color = textColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp
+        )
+    }
 }
 
 /**
