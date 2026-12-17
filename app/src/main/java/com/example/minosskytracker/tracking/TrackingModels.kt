@@ -2,6 +2,9 @@ package com.example.minosskytracker.tracking
 
 import kotlin.math.hypot
 
+/** Displayed class when a detection does not have a stable, consistent class. */
+const val UNKNOWN_CLASS_LABEL = "UNKNOWN"
+
 /** Common view of a detection that the tracker can associate with a track. */
 interface TrackObservation {
     val centerX: Float
@@ -88,7 +91,21 @@ data class TrackedObject(
     val lastObservedCenterX: Float,
     val lastObservedCenterY: Float,
     val lastObservedWidthNorm: Float,
-    val lastObservedHeightNorm: Float
+    val lastObservedHeightNorm: Float,
+    /** True when this track came from an AI detection, even if its class is UNKNOWN. */
+    val aiOrigin: Boolean = classId != null,
+    /** True when the displayed class was confirmed by consistent observations. */
+    val classStable: Boolean = classId != null && aiOrigin,
+    /** Share of recent class observations that agree with the displayed class. */
+    val classAgreement: Float = if (classId != null && aiOrigin) 1f else 0f,
+    /** Latest raw class id from the model, kept for diagnostics. */
+    val rawClassId: Int? = classId,
+    /** Latest raw class label from the model, kept for diagnostics. */
+    val rawLabel: String? = label,
+    /** Latest raw model confidence before smoothing, kept for diagnostics. */
+    val rawConfidence: Float = confidence,
+    /** True when substantial camera movement invalidated this track's old coordinates. */
+    val cameraStale: Boolean = false
 ) {
     /** Speed in normalised frame units per second (root sum of squares of velocity). */
     val speedPerSecond: Float get() = hypot(velocityX, velocityY)
@@ -96,13 +113,17 @@ data class TrackedObject(
     /** True when the box is a coasting prediction rather than a fresh observation. */
     val isPredicted: Boolean get() = status == TrackStatus.COASTING
 
-    /** True when this track came from a labelled AI detection, not a Phase 2A motion region. */
+    /** True when this track came from an AI detection, not a Phase 2A motion region. */
     val isAiTrack: Boolean
-        get() = classId != null && !label.isNullOrBlank()
+        get() = aiOrigin && !label.isNullOrBlank()
 
     /** Confirmed AI targets and coasting predictions are shown; tentative and lost are not. */
     val isDisplayable: Boolean
         get() = status == TrackStatus.CONFIRMED || status == TrackStatus.COASTING
+
+    /** Drawable AI overlay: fresh or trustworthy prediction, hidden while camera is moving. */
+    val isOverlayVisible: Boolean
+        get() = isDisplayable && isAiTrack && !cameraStale
 }
 
 /** Tunable thresholds for confirmation, association, coasting, expiry and target lock. */
@@ -128,6 +149,19 @@ data class TrackingConfig(
     // the new detection is clearly more confident than the track.
     val classMismatchPenalty: Float = 0.30f,
     val classSwitchConfidenceMargin: Float = 0.10f,
+    // Class stability: a displayed class needs several consistent observations.
+    val classHistorySize: Int = 6,
+    val classEstablishObservations: Int = 3,
+    val classSwitchObservations: Int = 4,
+    val classMinSupportObservations: Int = 3,
+    val classMinSupportRatio: Float = 0.65f,
+    val minStableClassConfidence: Float = 0.50f,
+    // Camera-motion awareness, in frame-height units per processed motion frame.
+    val cameraMotionSingleNorm: Float = 0.022f,
+    val cameraMotionAccumNorm: Float = 0.035f,
+    val cameraMotionStopNorm: Float = 0.003f,
+    val cameraMotionWindowMs: Long = 400L,
+    val cameraMotionMinConfidence: Float = 0.20f,
     // Smoothing.
     val sizeSmoothingAlpha: Float = 0.35f,
     val confidenceSmoothingAlpha: Float = 0.35f,
@@ -168,3 +202,15 @@ sealed class TargetLockOutcome {
     data class Released(val trackId: Long) : TargetLockOutcome()
     object NoTarget : TargetLockOutcome()
 }
+
+/** What the tracker did after one camera-motion measurement. */
+data class CameraMotionOutcome(
+    /** True when movement was large enough to make old predictions unreliable. */
+    val significant: Boolean = false,
+    /** True when live tracks were shifted by a reliable camera-shift estimate. */
+    val compensated: Boolean = false,
+    /** True when movement could not be compensated and all old tracks were cleared. */
+    val tracksReset: Boolean = false,
+    /** Previously locked track ID released by this reset, or null. */
+    val releasedTrackId: Long? = null
+)

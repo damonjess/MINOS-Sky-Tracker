@@ -17,7 +17,7 @@ object UnclassifiedMotionFilter {
         tracks: List<TrackedObject>
     ): List<MotionDetection> {
         if (motionDetections.isEmpty()) return emptyList()
-        val displayable = tracks.filter { it.isDisplayable && it.isAiTrack }
+        val displayable = tracks.filter { it.isOverlayVisible }
         if (displayable.isEmpty()) return motionDetections.take(MAX_REGIONS)
         val kept = ArrayList<MotionDetection>(motionDetections.size)
         for (motion in motionDetections) {

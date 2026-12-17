@@ -40,7 +40,7 @@ fun planCameraOverlays(
 ): CameraOverlayPlan {
     val aiTracks = tracks
         .asSequence()
-        .filter { it.isDisplayable && it.isAiTrack }
+        .filter { it.isOverlayVisible }
         .distinctBy { it.id }
         .toList()
     val diagnosticMotion = if (showMotionDiagnostics) {
@@ -56,7 +56,7 @@ fun planCameraOverlays(
 
 /** Colour role for a displayable AI track, or null when the track must not be drawn. */
 fun overlayStyle(track: TrackedObject, selected: Boolean): TrackOverlayStyle? = when {
-    !track.isDisplayable || !track.isAiTrack -> null
+    !track.isOverlayVisible -> null
     track.status == TrackStatus.CONFIRMED && selected -> TrackOverlayStyle.AI_CONFIRMED_SELECTED
     track.status == TrackStatus.CONFIRMED -> TrackOverlayStyle.AI_CONFIRMED
     track.status == TrackStatus.COASTING -> TrackOverlayStyle.AI_COASTING_PRED

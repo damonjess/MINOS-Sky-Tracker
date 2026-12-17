@@ -33,6 +33,18 @@ class ObjectTrackingEngine(
     private val log: (String) -> Unit = {}
 ) {
 
+    private data class ClassObservation(
+        val classId: Int,
+        val label: String,
+        val confidence: Float
+    )
+
+    private data class CameraShiftSample(
+        val timestampMs: Long,
+        val dxNorm: Float,
+        val dyNorm: Float
+    )
+
     private class Track(
         val id: Long,
         var status: TrackStatus,
@@ -54,10 +66,20 @@ class ObjectTrackingEngine(
         var previousCenterX: Float,
         var previousCenterY: Float,
         val kalman: KalmanTracker,
-        val trail: ArrayDeque<TrackPoint>
+        val trail: ArrayDeque<TrackPoint>,
+        val aiOrigin: Boolean = false,
+        val classHistory: ArrayDeque<ClassObservation> = ArrayDeque(),
+        var stableClassConfidence: Float = 0f,
+        var rawClassId: Int? = null,
+        var rawLabel: String? = null,
+        var rawConfidence: Float = 0f,
+        var classAgreement: Float = 0f,
+        var cameraStale: Boolean = false
     )
 
     private val tracks = ArrayList<Track>()
+    private val cameraShiftSamples = ArrayDeque<CameraShiftSample>()
+    private var cameraMotionActive = false
     private var nextTrackId = 1L
     private var selectedTrackId: Long? = null
     private var frameAspect = 0.75f
@@ -448,6 +470,7 @@ class ObjectTrackingEngine(
         for (track in tracks) {
             if (track.status != TrackStatus.CONFIRMED) continue
             if (track.consecutiveMissed != 0) continue
+            if (track.cameraStale) continue
             if (track.confidence < config.minLockConfidence) continue
             val dx = (track.kalman.x - 0.5f) * aspect
             val dy = track.kalman.y - 0.5f
@@ -487,6 +510,8 @@ class ObjectTrackingEngine(
         selectedTrackId = null
         val count = tracks.size
         tracks.clear()
+        cameraShiftSamples.clear()
+        cameraMotionActive = false
         lastUpdateMs = Long.MIN_VALUE
         if (released != null) {
             log(String.format(Locale.US, "lock-released id=%d reason=reset", released))
@@ -499,12 +524,255 @@ class ObjectTrackingEngine(
     @Synchronized
     fun selectedTrackId(): Long? = selectedTrackId
 
+    /**
+     * Feed one camera-motion estimate measured from the low-resolution motion frame.
+     *
+     * [shiftXNorm] and [shiftYNorm] are scene content shifts in normalised frame
+     * coordinates: positive x means content moved right in the new frame. Reliable small
+     * shifts translate live tracks to keep their IDs aligned with the scene. A single big
+     * shift or accumulated movement over [TrackingConfig.cameraMotionWindowMs] is
+     * significant: old predictions become stale and are hidden until a fresh AI
+     * observation confirms the track again. Excessive movement that cannot be measured
+     * reliably clears the old tracks instead of guessing where they went.
+     */
+    @Synchronized
+    fun onCameraMotion(
+        shiftXNorm: Float,
+        shiftYNorm: Float,
+        frameAspect: Float,
+        confidence: Float,
+        reliable: Boolean,
+        excessive: Boolean,
+        nowMs: Long
+    ): CameraMotionOutcome {
+        if (tracks.isEmpty()) {
+            cameraShiftSamples.clear()
+            cameraMotionActive = false
+            return CameraMotionOutcome()
+        }
+        val aspect = if (frameAspect.isFinite() && frameAspect > 0f) {
+            frameAspect.coerceIn(0.2f, 5f)
+        } else {
+            this.frameAspect
+        }
+        if (!reliable || !shiftXNorm.isFinite() || !shiftYNorm.isFinite() ||
+            confidence < config.cameraMotionMinConfidence
+        ) {
+            return CameraMotionOutcome()
+        }
+        if (excessive) {
+            val released = selectedTrackId
+            selectedTrackId = null
+            val count = tracks.size
+            tracks.clear()
+            cameraShiftSamples.clear()
+            cameraMotionActive = false
+            log(
+                String.format(
+                    Locale.US,
+                    "camera-motion reset tracks=%d released=%d nowMs=%d",
+                    count,
+                    released ?: -1L,
+                    nowMs
+                )
+            )
+            if (released != null) {
+                log(String.format(Locale.US, "lock-released id=%d reason=camera-motion", released))
+            }
+            return CameraMotionOutcome(
+                significant = true,
+                tracksReset = true,
+                releasedTrackId = released
+            )
+        }
+
+        // Compensate every live track by this frame's reliable content shift.
+        for (track in tracks) {
+            track.kalman.translate(shiftXNorm, shiftYNorm)
+            track.lastObservedCenterX += shiftXNorm
+            track.lastObservedCenterY += shiftYNorm
+            track.previousCenterX += shiftXNorm
+            track.previousCenterY += shiftYNorm
+        }
+
+        val singleMag = hypot(shiftXNorm * aspect, shiftYNorm)
+        if (singleMag < config.cameraMotionStopNorm) {
+            // The camera stopped: old movement samples must not keep hiding fresh tracks.
+            val wasActive = cameraMotionActive
+            cameraMotionActive = false
+            cameraShiftSamples.clear()
+            if (wasActive) {
+                log(String.format(Locale.US, "camera-motion settled nowMs=%d", nowMs))
+            }
+            return CameraMotionOutcome()
+        }
+
+        while (cameraShiftSamples.isNotEmpty() &&
+            nowMs - cameraShiftSamples.first().timestampMs > config.cameraMotionWindowMs
+        ) {
+            cameraShiftSamples.removeFirst()
+        }
+        cameraShiftSamples.addLast(CameraShiftSample(nowMs, shiftXNorm, shiftYNorm))
+        var sumX = 0f
+        var sumY = 0f
+        for (sample in cameraShiftSamples) {
+            sumX += sample.dxNorm
+            sumY += sample.dyNorm
+        }
+        val accumMag = hypot(sumX * aspect, sumY)
+        val significant = singleMag >= config.cameraMotionSingleNorm ||
+            accumMag >= config.cameraMotionAccumNorm
+        if (!significant) {
+            if (cameraMotionActive) {
+                cameraMotionActive = false
+                cameraShiftSamples.clear()
+                log(String.format(Locale.US, "camera-motion settled nowMs=%d", nowMs))
+            }
+            return CameraMotionOutcome()
+        }
+
+        // This frame's shift is already applied above. The accumulated window may include
+        // earlier reliable frames that were also applied, so no extra translation is done here.
+        var staleCount = 0
+        for (track in tracks) {
+            track.kalman.resetVelocity()
+            track.trail.clear()
+            track.cameraStale = true
+            staleCount++
+        }
+        if (!cameraMotionActive) {
+            cameraMotionActive = true
+            log(
+                String.format(
+                    Locale.US,
+                    "camera-motion significant shift=(%.3f,%.3f) window=(%.3f,%.3f) confidence=%.2f staleTracks=%d nowMs=%d",
+                    shiftXNorm,
+                    shiftYNorm,
+                    sumX,
+                    sumY,
+                    confidence,
+                    staleCount,
+                    nowMs
+                )
+            )
+        }
+        return CameraMotionOutcome(significant = true, compensated = true)
+    }
+
+    /** Update the per-track class history and choose a stable display label. */
+    private fun observeClass(track: Track, det: TrackObservation) {
+        val classId = det.classId ?: return
+        val label = det.label?.takeIf { it.isNotBlank() } ?: UNKNOWN_CLASS_LABEL
+        val confidence = det.confidence.coerceIn(0f, 1f)
+        track.rawClassId = classId
+        track.rawLabel = label
+        track.rawConfidence = confidence
+
+        val maxHistory = config.classHistorySize.coerceAtLeast(1)
+        while (track.classHistory.size >= maxHistory) track.classHistory.removeFirst()
+        track.classHistory.addLast(ClassObservation(classId, label, confidence))
+        val historySize = track.classHistory.size
+
+        // Trailing consecutive run of the newest predicted class.
+        val trailingClass = track.classHistory.last().classId
+        var trailingRun = 0
+        var trailingConfSum = 0f
+        for (i in track.classHistory.indices.reversed()) {
+            val observation = track.classHistory[i]
+            if (observation.classId != trailingClass) break
+            trailingRun++
+            trailingConfSum += observation.confidence
+        }
+        val trailingAvgConfidence = if (trailingRun > 0) trailingConfSum / trailingRun else 0f
+
+        val establishHits = config.classEstablishObservations.coerceAtLeast(2)
+        val switchHits = config.classSwitchObservations.coerceAtLeast(establishHits)
+        var currentStable = track.classId
+        when {
+            currentStable == null -> {
+                if (trailingRun >= establishHits &&
+                    trailingAvgConfidence >= config.minStableClassConfidence
+                ) {
+                    track.classId = trailingClass
+                    track.label = track.classHistory.last().label
+                    track.stableClassConfidence = trailingAvgConfidence
+                } else {
+                    track.classId = null
+                    track.label = null
+                    track.stableClassConfidence = 0f
+                }
+            }
+
+            trailingClass == currentStable -> {
+                if (trailingAvgConfidence >= config.minStableClassConfidence) {
+                    track.stableClassConfidence = trailingAvgConfidence
+                }
+            }
+
+            trailingRun >= switchHits &&
+                trailingAvgConfidence >= config.minStableClassConfidence &&
+                trailingAvgConfidence >= track.stableClassConfidence + config.classSwitchConfidenceMargin -> {
+                track.classId = trailingClass
+                track.label = track.classHistory.last().label
+                track.stableClassConfidence = trailingAvgConfidence
+                currentStable = trailingClass
+            }
+        }
+
+        // If the recent observations disagree with each other, do not confidently keep
+        // the old category: drop to UNKNOWN until a class is consistent again.
+        var dominantCount = 0
+        val activeClass = track.classId
+        if (activeClass != null) {
+            var activeCount = 0
+            for (observation in track.classHistory) {
+                if (observation.classId == activeClass) activeCount++
+            }
+            for (observation in track.classHistory) {
+                var count = 0
+                for (other in track.classHistory) {
+                    if (other.classId == observation.classId) count++
+                }
+                if (count > dominantCount) dominantCount = count
+            }
+            val ratio = activeCount.toFloat() / historySize
+            if (activeCount < config.classMinSupportObservations ||
+                ratio < config.classMinSupportRatio
+            ) {
+                track.classId = null
+                track.label = null
+                track.stableClassConfidence = 0f
+            }
+        } else {
+            for (observation in track.classHistory) {
+                var count = 0
+                for (other in track.classHistory) {
+                    if (other.classId == observation.classId) count++
+                }
+                if (count > dominantCount) dominantCount = count
+            }
+        }
+        track.classAgreement = if (historySize > 0) {
+            val active = track.classId
+            if (active != null) {
+                var activeCount = 0
+                for (observation in track.classHistory) {
+                    if (observation.classId == active) activeCount++
+                }
+                activeCount.toFloat() / historySize
+            } else {
+                dominantCount.toFloat() / historySize
+            }
+        } else {
+            0f
+        }
+    }
+
     private fun applyObservation(track: Track, det: TrackObservation, nowMs: Long) {
         val oldStatus = track.status
         val gapMs = nowMs - track.lastObservationMs
         val wasLost = oldStatus == TrackStatus.LOST
         val wasReacquired = oldStatus == TrackStatus.COASTING || oldStatus == TrackStatus.LOST
-        val previousConfidence = track.confidence
 
         track.kalman.update(det.centerX, det.centerY)
         val sizeAlpha = config.sizeSmoothingAlpha.coerceIn(0.05f, 1f)
@@ -513,16 +781,8 @@ class ObjectTrackingEngine(
         val confAlpha = config.confidenceSmoothingAlpha.coerceIn(0.05f, 1f)
         track.confidence = (track.confidence * (1f - confAlpha) + det.confidence * confAlpha)
             .coerceIn(MIN_CONFIDENCE, 1f)
-        if (det.classId != null) {
-            val currentClass = track.classId
-            if (currentClass == null ||
-                currentClass == det.classId ||
-                det.confidence >= previousConfidence + config.classSwitchConfidenceMargin
-            ) {
-                track.classId = det.classId
-                track.label = det.label
-            }
-        }
+        observeClass(track, det)
+        track.cameraStale = false
         track.observationCount++
         track.consecutiveMissed = 0
         track.lastObservationMs = nowMs
@@ -583,6 +843,16 @@ class ObjectTrackingEngine(
      */
     private fun associationCost(track: Track, det: TrackObservation, nowMs: Long): Float {
         val aspect = frameAspect
+        // After camera movement, never hand an old ID to an object of a different
+        // stable class just because it happens to be near the shifted position.
+        if (track.cameraStale &&
+            track.classId != null &&
+            det.classId != null &&
+            track.classId != det.classId
+        ) {
+            return Float.POSITIVE_INFINITY
+        }
+
         val predictedX = track.kalman.x
         val predictedY = track.kalman.y
         val dx = (det.centerX - predictedX) * aspect
@@ -658,6 +928,12 @@ class ObjectTrackingEngine(
         kalman.initialize(det.centerX, det.centerY)
         val trail = ArrayDeque<TrackPoint>(config.maxTrailPoints)
         trail.addLast(TrackPoint(det.centerX, det.centerY))
+        val aiOrigin = det.classId != null
+        val rawLabel = det.label?.takeIf { it.isNotBlank() } ?: UNKNOWN_CLASS_LABEL
+        val classHistory = ArrayDeque<ClassObservation>()
+        if (aiOrigin) {
+            classHistory.addLast(ClassObservation(det.classId!!, rawLabel, det.confidence))
+        }
         val track = Track(
             id = nextTrackId++,
             status = TrackStatus.TENTATIVE,
@@ -668,8 +944,10 @@ class ObjectTrackingEngine(
             consecutiveMissed = 0,
             framesTracked = 1,
             confidence = det.confidence.coerceIn(MIN_CONFIDENCE, 1f),
-            classId = det.classId,
-            label = det.label,
+            // A class is shown only after consistent observations. Until then the snapshot
+            // exposes UNKNOWN (tentative tracks are never drawn as targets).
+            classId = null,
+            label = null,
             widthNorm = det.widthNorm,
             heightNorm = det.heightNorm,
             lastObservedCenterX = det.centerX,
@@ -679,7 +957,13 @@ class ObjectTrackingEngine(
             previousCenterX = det.centerX,
             previousCenterY = det.centerY,
             kalman = kalman,
-            trail = trail
+            trail = trail,
+            aiOrigin = aiOrigin,
+            classHistory = classHistory,
+            rawClassId = det.classId,
+            rawLabel = if (det.classId != null) rawLabel else null,
+            rawConfidence = det.confidence,
+            classAgreement = if (aiOrigin) 1f / classHistory.size else 0f
         )
         log(
             String.format(
@@ -719,6 +1003,23 @@ class ObjectTrackingEngine(
         } else {
             null
         }
+        val displayClassId: Int?
+        val displayLabel: String?
+        if (!track.aiOrigin) {
+            displayClassId = null
+            displayLabel = null
+        } else if (track.classId != null && track.label != null) {
+            displayClassId = track.classId
+            displayLabel = track.label
+        } else if (track.status == TrackStatus.TENTATIVE) {
+            // Tentative tracks are not drawn. Keep the raw label available for diagnostics
+            // and existing association tests until the class is stable or UNKNOWN.
+            displayClassId = track.rawClassId
+            displayLabel = track.rawLabel
+        } else {
+            displayClassId = null
+            displayLabel = UNKNOWN_CLASS_LABEL
+        }
         return TrackedObject(
             id = track.id,
             status = track.status,
@@ -737,13 +1038,20 @@ class ObjectTrackingEngine(
             missedObservations = track.missedObservations,
             consecutiveMissed = track.consecutiveMissed,
             confidence = track.confidence,
-            classId = track.classId,
-            label = track.label,
+            classId = displayClassId,
+            label = displayLabel,
             trail = ArrayList(track.trail),
             lastObservedCenterX = track.lastObservedCenterX,
             lastObservedCenterY = track.lastObservedCenterY,
             lastObservedWidthNorm = track.lastObservedWidthNorm,
-            lastObservedHeightNorm = track.lastObservedHeightNorm
+            lastObservedHeightNorm = track.lastObservedHeightNorm,
+            aiOrigin = track.aiOrigin,
+            classStable = track.aiOrigin && track.classId != null && track.label != null,
+            classAgreement = track.classAgreement,
+            rawClassId = track.rawClassId,
+            rawLabel = track.rawLabel,
+            rawConfidence = track.rawConfidence,
+            cameraStale = track.cameraStale
         )
     }
 

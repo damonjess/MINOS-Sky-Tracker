@@ -55,6 +55,23 @@ class KalmanTracker(
     }
 
     /**
+     * Shift the estimated position after a measured camera movement.
+     * Velocity is left unchanged; call [resetVelocity] when the movement makes the
+     * previous velocity unreliable.
+     */
+    fun translate(dx: Float, dy: Float) {
+        if (!initialized) return
+        x += dx
+        y += dy
+    }
+
+    /** Drop the estimated velocity after substantial camera movement. */
+    fun resetVelocity() {
+        vx = 0f
+        vy = 0f
+    }
+
+    /**
      * Advance the state by [dtSeconds] with the constant-velocity model:
      * x' = x + vx*dt, y' = y + vy*dt, velocity unchanged.
      */

@@ -63,6 +63,16 @@ data class MotionFrameResult(
     val appliedShiftX: Float = 0f,
     val appliedShiftY: Float = 0f,
     val shiftApplied: Boolean = false,
+    /** True when the global frame-shift estimate passed reliability checks. */
+    val globalMotionReliable: Boolean = false,
+    /** Confidence of the global frame-shift estimate. */
+    val globalMotionConfidence: Float = 0f,
+    /** True when the camera movement is too large to compensate reliably. */
+    val globalMotionExcessive: Boolean = false,
+    /** Scene content shift in normalised frame coordinates (positive = content moved right). */
+    val contentShiftX: Float = 0f,
+    /** Scene content shift in normalised frame coordinates (positive = content moved down). */
+    val contentShiftY: Float = 0f,
     val frameWidth: Int = 0,
     val frameHeight: Int = 0
 )

@@ -77,6 +77,10 @@ class MotionDetectionEngine {
 
         try {
             val motion = estimateGlobalMotion(width, height)
+            val shiftXNorm = if (motion.reliable) motion.dx / width else 0f
+            val shiftYNorm = if (motion.reliable) motion.dy / height else 0f
+            val contentShiftX = if (motion.reliable) -shiftXNorm else 0f
+            val contentShiftY = if (motion.reliable) -shiftYNorm else 0f
 
             var dxI = 0
             var dyI = 0
@@ -145,9 +149,6 @@ class MotionDetectionEngine {
                 lightingDisturbance ||
                 noiseMedian > 12
 
-            val shiftXNorm = if (motion.reliable) motion.dx / width else 0f
-            val shiftYNorm = if (motion.reliable) motion.dy / height else 0f
-
             if (motion.excessive || lightingDisturbance) {
                 return MotionFrameResult(
                     detections = emptyList(),
@@ -162,6 +163,11 @@ class MotionDetectionEngine {
                     appliedShiftX = shiftXNorm,
                     appliedShiftY = shiftYNorm,
                     shiftApplied = shiftApplied,
+                    globalMotionReliable = motion.reliable,
+                    globalMotionConfidence = motion.confidence,
+                    globalMotionExcessive = motion.excessive,
+                    contentShiftX = contentShiftX,
+                    contentShiftY = contentShiftY,
                     frameWidth = width,
                     frameHeight = height
                 )
@@ -298,6 +304,11 @@ class MotionDetectionEngine {
                 appliedShiftX = shiftXNorm,
                 appliedShiftY = shiftYNorm,
                 shiftApplied = shiftApplied,
+                globalMotionReliable = motion.reliable,
+                globalMotionConfidence = motion.confidence,
+                globalMotionExcessive = motion.excessive,
+                contentShiftX = contentShiftX,
+                contentShiftY = contentShiftY,
                 frameWidth = width,
                 frameHeight = height
             )
@@ -382,15 +393,16 @@ class MotionDetectionEngine {
     )
 
     /**
-     * Estimate global camera translation by searching small frame offsets and
-     * minimising the mean absolute luma difference over a subsampled grid.
+     * Estimate global camera translation by minimising the mean absolute luma
+     * difference over a subsampled grid.
      * Returns the shift (dx, dy) such that prev(x + dx, y + dy) matches curr(x, y).
      * Confidence measures how clearly the best offset wins over the next offset.
+     *
+     * A full ±5 px local search handles normal hand and camera movement exactly.
+     * When no reliable local match exists, a wider coarse search (±12% of the smaller
+     * side) detects large camera jumps so the tracker can reset instead of guessing.
      */
     private fun estimateGlobalMotion(w: Int, h: Int): GlobalMotion {
-        val radius = (min(w, h) * 0.035f).roundToInt().coerceIn(3, 5)
-        val side = 2 * radius + 1
-
         // Scene texture: mean absolute gradient of the previous blurred frame.
         var gradientSum = 0L
         var gradientCount = 0
@@ -411,32 +423,110 @@ class MotionDetectionEngine {
             return GlobalMotion(0f, 0f, 0f, false, false)
         }
 
-        var bestMilli = Int.MAX_VALUE
-        var bestDx = 0
-        var bestDy = 0
-        var bufIdx = 0
-        for (dy in -radius..radius) {
-            for (dx in -radius..radius) {
-                val xStart = max(0, -dx)
-                val xEnd = min(w - 1, w - 1 - dx)
-                val yStart = max(0, -dy)
-                val yEnd = min(h - 1, h - 1 - dy)
-                var sum = 0L
-                var count = 0
-                var y = yStart
-                while (y <= yEnd) {
-                    val cRow = y * w
-                    val pRow = (y + dy) * w + dx
-                    var x = xStart
-                    while (x <= xEnd) {
-                        sum += abs(currBlur[cRow + x] - prevBlur[pRow + x])
-                        count++
-                        x += 2
-                    }
-                    y += 2
+        val sampleStep = 2
+        val maxSamples = ((w + sampleStep - 1) / sampleStep) * ((h + sampleStep - 1) / sampleStep)
+        val minSamples = max(1, (maxSamples * 0.50f).toInt())
+        val maxShift = max(3f, min(w, h) * 0.035f)
+
+        fun sadMilli(dx: Int, dy: Int): Int {
+            val xStart = max(0, -dx)
+            val xEnd = min(w - 1, w - 1 - dx)
+            val yStart = max(0, -dy)
+            val yEnd = min(h - 1, h - 1 - dy)
+            var sum = 0L
+            var count = 0
+            var y = yStart
+            while (y <= yEnd) {
+                val cRow = y * w
+                val pRow = (y + dy) * w + dx
+                var x = xStart
+                while (x <= xEnd) {
+                    sum += abs(currBlur[cRow + x] - prevBlur[pRow + x])
+                    count++
+                    x += sampleStep
                 }
-                val avgMilli = if (count == 0) Int.MAX_VALUE else ((sum * 1000L) / count).toInt()
+                y += sampleStep
+            }
+            return if (count < minSamples) Int.MAX_VALUE else ((sum * 1000L) / count).toInt()
+        }
+
+        // Stage 1: exact local search (±5 px).
+        val localRadius = 5
+        var localBestMilli = Int.MAX_VALUE
+        var localDx = 0
+        var localDy = 0
+        var bufIdx = 0
+        for (dy in -localRadius..localRadius) {
+            for (dx in -localRadius..localRadius) {
+                val value = sadMilli(dx, dy)
+                sadBuffer[bufIdx++] = value
+                if (value < localBestMilli) {
+                    localBestMilli = value
+                    localDx = dx
+                    localDy = dy
+                }
+            }
+        }
+        if (localBestMilli != Int.MAX_VALUE) {
+            var localSecond = Int.MAX_VALUE
+            bufIdx = 0
+            for (dy in -localRadius..localRadius) {
+                for (dx in -localRadius..localRadius) {
+                    val value = sadBuffer[bufIdx++]
+                    if ((abs(dx - localDx) >= 2 || abs(dy - localDy) >= 2) && value < localSecond) {
+                        localSecond = value
+                    }
+                }
+            }
+            val bestAvg = localBestMilli / 1000f
+            val secondAvg = if (localSecond == Int.MAX_VALUE) bestAvg else localSecond / 1000f
+            val contrast = (secondAvg - bestAvg).coerceAtLeast(0f)
+            val confidence = if (secondAvg <= 0.01f) {
+                0f
+            } else {
+                (contrast / (secondAvg + 0.25f)).coerceIn(0f, 1f)
+            }
+            val measurable = bestAvg <= 16f && contrast >= 0.4f && confidence >= 0.18f
+            if (measurable) {
+                val dx = localDx.toFloat()
+                val dy = localDy.toFloat()
+                val saturated = abs(localDx) >= localRadius || abs(localDy) >= localRadius
+                val excessive = saturated || hypot(dx, dy) >= maxShift
+                return GlobalMotion(dx, dy, confidence, reliable = true, excessive = excessive)
+            }
+        }
+
+        // Stage 2: wide coarse-to-fine search for large camera jumps.
+        val radius = (min(w, h) * 0.12f).roundToInt().coerceIn(localRadius + 1, 18)
+        val coarseStep = 2
+        var coarseBestMilli = Int.MAX_VALUE
+        var coarseDx = 0
+        var coarseDy = 0
+        bufIdx = 0
+        for (dy in -radius..radius step coarseStep) {
+            for (dx in -radius..radius step coarseStep) {
+                val avgMilli = sadMilli(dx, dy)
                 sadBuffer[bufIdx++] = avgMilli
+                if (avgMilli < coarseBestMilli) {
+                    coarseBestMilli = avgMilli
+                    coarseDx = dx
+                    coarseDy = dy
+                }
+            }
+        }
+        if (coarseBestMilli == Int.MAX_VALUE) {
+            return GlobalMotion(0f, 0f, 0f, false, false)
+        }
+
+        var bestMilli = coarseBestMilli
+        var bestDx = coarseDx
+        var bestDy = coarseDy
+        for (dy in (coarseDy - 1)..(coarseDy + 1)) {
+            if (abs(dy) > radius) continue
+            for (dx in (coarseDx - 1)..(coarseDx + 1)) {
+                if (abs(dx) > radius) continue
+                if (dx == coarseDx && dy == coarseDy) continue
+                val avgMilli = sadMilli(dx, dy)
                 if (avgMilli < bestMilli) {
                     bestMilli = avgMilli
                     bestDx = dx
@@ -445,18 +535,16 @@ class MotionDetectionEngine {
             }
         }
 
-        // Second-best offset must be at least two pixels away from the best.
         var secondMilli = Int.MAX_VALUE
         bufIdx = 0
-        for (dy in -radius..radius) {
-            for (dx in -radius..radius) {
+        for (dy in -radius..radius step coarseStep) {
+            for (dx in -radius..radius step coarseStep) {
                 val value = sadBuffer[bufIdx++]
                 if ((abs(dx - bestDx) >= 2 || abs(dy - bestDy) >= 2) && value < secondMilli) {
                     secondMilli = value
                 }
             }
         }
-        if (side <= 0) return GlobalMotion(0f, 0f, 0f, false, false)
 
         val bestAvg = bestMilli / 1000f
         val secondAvg = if (secondMilli == Int.MAX_VALUE) bestAvg else secondMilli / 1000f
@@ -466,19 +554,13 @@ class MotionDetectionEngine {
         } else {
             (contrast / (secondAvg + 0.25f)).coerceIn(0f, 1f)
         }
-
-        val measurable = texture >= 1.0f &&
-            bestAvg <= 16f &&
-            contrast >= 0.4f &&
-            confidence >= 0.18f
+        val measurable = bestAvg <= 16f && contrast >= 0.4f && confidence >= 0.18f
         val dx = bestDx.toFloat()
         val dy = bestDy.toFloat()
         if (!measurable) {
             return GlobalMotion(dx, dy, confidence, reliable = false, excessive = false)
         }
-
         val saturated = abs(bestDx) >= radius || abs(bestDy) >= radius
-        val maxShift = max(3f, min(w, h) * 0.035f)
         val excessive = saturated || hypot(dx, dy) >= maxShift
         return GlobalMotion(dx, dy, confidence, reliable = true, excessive = excessive)
     }

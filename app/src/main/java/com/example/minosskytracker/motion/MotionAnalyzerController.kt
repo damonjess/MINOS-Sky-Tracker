@@ -117,6 +117,9 @@ class MotionAnalyzerController(context: Context) {
     private var lockLostLatch: Long? = null
 
     @Volatile
+    private var lastSignificantCameraMotionMs = 0L
+
+    @Volatile
     private var closed = false
 
     private val analyzer = object : ImageAnalysis.Analyzer {
@@ -208,6 +211,7 @@ class MotionAnalyzerController(context: Context) {
         trackingEngine.reset()
         pendingAiResult.set(null)
         lockLostLatch = null
+        lastSignificantCameraMotionMs = 0L
         _uiState.update {
             it.copy(
                 cameraActive = false,
@@ -231,6 +235,7 @@ class MotionAnalyzerController(context: Context) {
         trackingEngine.reset()
         pendingAiResult.set(null)
         lockLostLatch = null
+        lastSignificantCameraMotionMs = 0L
         _uiState.update {
             it.copy(
                 cameraActive = false,
@@ -324,6 +329,7 @@ class MotionAnalyzerController(context: Context) {
             val released = trackingEngine.reset()
             if (released != null) lockLostLatch = released
             pendingAiResult.set(null)
+            lastSignificantCameraMotionMs = 0L
         }
         lastProcessedElapsedMs = now
 
@@ -357,15 +363,19 @@ class MotionAnalyzerController(context: Context) {
         var lockLostFromUpdate: Long? = null
         val pending = pendingAiResult.getAndSet(null)
         if (pending != null) {
-            try {
-                val updated = trackingEngine.update(
-                    pending.detections,
-                    pending.frameElapsedMs,
-                    pending.frameAspect
-                )
-                lockLostFromUpdate = updated.lockLostTrackId
-            } catch (error: Exception) {
-                Log.w(TAG, "Tracking update failed", error)
+            // An AI result from before a significant camera movement describes the old
+            // scene coordinates. Drop it so old boxes cannot be drawn after the move.
+            if (pending.frameElapsedMs >= lastSignificantCameraMotionMs) {
+                try {
+                    val updated = trackingEngine.update(
+                        pending.detections,
+                        pending.frameElapsedMs,
+                        pending.frameAspect
+                    )
+                    lockLostFromUpdate = updated.lockLostTrackId
+                } catch (error: Exception) {
+                    Log.w(TAG, "Tracking update failed", error)
+                }
             }
             aiInferenceMs = pending.inferenceMs
             aiDecodeMs = pending.decodeMs
@@ -384,6 +394,31 @@ class MotionAnalyzerController(context: Context) {
             aiIntervalMs = AiCadencePolicy.nextIntervalMs(aiIntervalMs, totalAiMs)
         }
 
+        // Feed the global camera-motion estimate into the tracker. Significant movement
+        // hides old predicted boxes and compensates reliable movement; excessive movement
+        // clears old tracks instead of guessing where they went.
+        var lockLostFromMotion: Long? = null
+        try {
+            val motionOutcome = trackingEngine.onCameraMotion(
+                shiftXNorm = result.contentShiftX,
+                shiftYNorm = result.contentShiftY,
+                frameAspect = frameAspect,
+                confidence = result.globalMotionConfidence,
+                reliable = result.globalMotionReliable,
+                excessive = result.globalMotionExcessive,
+                nowMs = now
+            )
+            if (motionOutcome.significant) {
+                lastSignificantCameraMotionMs = now
+                if (motionOutcome.tracksReset) pendingAiResult.set(null)
+                if (motionOutcome.releasedTrackId != null) {
+                    lockLostFromMotion = motionOutcome.releasedTrackId
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TRACK_TAG, "Camera motion update failed", error)
+        }
+
         // If AI became unavailable, clear tracks so stale boxes are not shown.
         val currentAiStatus = aiStatus
         if (currentAiStatus != AiStatus.ACTIVE && lastObservedAiStatus == AiStatus.ACTIVE) {
@@ -395,11 +430,12 @@ class MotionAnalyzerController(context: Context) {
         }
         lastObservedAiStatus = currentAiStatus
 
+        val lockLostThisFrame = lockLostFromUpdate ?: lockLostFromMotion
         val tracking: TrackingFrameResult = if (currentAiStatus == AiStatus.ACTIVE) {
             try {
                 val projected = trackingEngine.predictOnly(now)
-                if (lockLostFromUpdate != null) {
-                    projected.copy(lockLostTrackId = lockLostFromUpdate)
+                if (lockLostThisFrame != null) {
+                    projected.copy(lockLostTrackId = lockLostThisFrame)
                 } else {
                     projected
                 }
@@ -458,7 +494,7 @@ class MotionAnalyzerController(context: Context) {
                 METRICS_TAG,
                 String.format(
                     Locale.US,
-                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) activeTracks=%d targets=%d tentative=%d coasting=%d lost=%d selectedId=%d pssKb=%d frames=%d aiStatus=%s aiInferMs=%.1f aiDecodeMs=%.1f aiPrepMs=%.1f aiFps=%.1f aiIntervalMs=%d aiDetections=%d unclassifiedMotion=%d aiFrames=%d aiErrors=%d aiLoadMs=%d",
+                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) globalRel=%s globalConf=%.2f globalExcessive=%s contentShift=(%.3f,%.3f) activeTracks=%d targets=%d tentative=%d coasting=%d lost=%d selectedId=%d pssKb=%d frames=%d aiStatus=%s aiInferMs=%.1f aiDecodeMs=%.1f aiPrepMs=%.1f aiFps=%.1f aiIntervalMs=%d aiDetections=%d unclassifiedMotion=%d aiFrames=%d aiErrors=%d aiLoadMs=%d",
                     fps,
                     avgProcessMs,
                     minIntervalMs,
@@ -472,6 +508,11 @@ class MotionAnalyzerController(context: Context) {
                     result.noiseFloor,
                     result.appliedShiftX,
                     result.appliedShiftY,
+                    result.globalMotionReliable,
+                    result.globalMotionConfidence,
+                    result.globalMotionExcessive,
+                    result.contentShiftX,
+                    result.contentShiftY,
                     tracking.tracks.size,
                     tracking.confirmedTargetCount,
                     tracking.tentativeCount,
@@ -618,7 +659,7 @@ class MotionAnalyzerController(context: Context) {
             builder.append(
                 String.format(
                     Locale.US,
-                    "id=%d:%s:%s:hits=%d:miss=%d:cx=%.3f:cy=%.3f:vx=%.2f:vy=%.2f:conf=%.2f",
+                    "id=%d:%s:%s:hits=%d:miss=%d:cx=%.3f:cy=%.3f:vx=%.2f:vy=%.2f:conf=%.2f:classStable=%s:agree=%.2f:raw=%s:rawConf=%.2f:stale=%s",
                     t.id,
                     t.status.name,
                     t.label ?: "-",
@@ -628,7 +669,12 @@ class MotionAnalyzerController(context: Context) {
                     t.centerY,
                     t.velocityX,
                     t.velocityY,
-                    t.confidence
+                    t.confidence,
+                    t.classStable,
+                    t.classAgreement,
+                    t.rawLabel ?: "-",
+                    t.rawConfidence,
+                    t.cameraStale
                 )
             )
         }
