@@ -2,6 +2,30 @@ package com.example.minosskytracker.tracking
 
 import kotlin.math.hypot
 
+/** Common view of a detection that the tracker can associate with a track. */
+interface TrackObservation {
+    val centerX: Float
+    val centerY: Float
+    val widthNorm: Float
+    val heightNorm: Float
+    val confidence: Float
+    /** COCO class id for AI detections, or null for motion-only detections. */
+    val classId: Int?
+    /** Display label for AI detections, or null for motion-only detections. */
+    val label: String?
+}
+
+/** One AI object detection ready for the tracker. */
+data class TrackDetection(
+    override val centerX: Float,
+    override val centerY: Float,
+    override val widthNorm: Float,
+    override val heightNorm: Float,
+    override val confidence: Float,
+    override val classId: Int? = null,
+    override val label: String? = null
+) : TrackObservation
+
 /** Lifecycle states of a persistent track. */
 enum class TrackStatus {
     /** Newly detected, not yet confirmed. Never drawn as a target. */
@@ -55,6 +79,10 @@ data class TrackedObject(
     val missedObservations: Int,
     val consecutiveMissed: Int,
     val confidence: Float,
+    /** COCO class id for AI tracks, or null for motion-only tracks. */
+    val classId: Int? = null,
+    /** Display label for AI tracks (for example BOTTLE), or null for motion-only tracks. */
+    val label: String? = null,
     /** History of smoothed positions recorded only on real observations. */
     val trail: List<TrackPoint>,
     val lastObservedCenterX: Float,
@@ -79,9 +107,12 @@ data class TrackingConfig(
     val confirmHits: Int = 3,
     val confirmWindowFrames: Int = 5,
     val maxTentativeMisses: Int = 2,
-    // Coasting (~500-700 ms) and expiry (~1.5-2 s) without a fresh observation.
-    val coastMaxMs: Long = 600L,
-    val expireMs: Long = 1800L,
+    // Coasting (~1.2 s) and expiry (~2.6 s) without a fresh observation.
+    // The coast window covers at least one missed AI frame, so the box stays visible
+    // as a dashed prediction. The longer expiry lets a track survive a short
+    // obstruction between AI frames and reacquire with the same ID.
+    val coastMaxMs: Long = 1200L,
+    val expireMs: Long = 2600L,
     // Association gates and costs, measured in frame-height units.
     val baseGateNorm: Float = 0.12f,
     val sizeGateFactor: Float = 0.60f,
@@ -89,6 +120,10 @@ data class TrackingConfig(
     val maxGateNorm: Float = 0.40f,
     val maxAssociationCost: Float = 0.86f,
     val lostReacquirePenalty: Float = 0.22f,
+    // Class consistency: a different class costs more, and a label only switches when
+    // the new detection is clearly more confident than the track.
+    val classMismatchPenalty: Float = 0.30f,
+    val classSwitchConfidenceMargin: Float = 0.10f,
     // Smoothing.
     val sizeSmoothingAlpha: Float = 0.35f,
     val confidenceSmoothingAlpha: Float = 0.35f,

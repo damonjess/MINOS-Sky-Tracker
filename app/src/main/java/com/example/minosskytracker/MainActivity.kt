@@ -50,12 +50,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.minosskytracker.ai.AiStatus
+import com.example.minosskytracker.camera.CameraZoomController
+import com.example.minosskytracker.camera.formatZoomRatio
 import com.example.minosskytracker.motion.MotionAnalyzerController
+import com.example.minosskytracker.motion.MotionDetection
 import com.example.minosskytracker.motion.MotionSensitivity
 import com.example.minosskytracker.tracking.TargetLockOutcome
 import com.example.minosskytracker.tracking.TrackStatus
@@ -68,6 +73,7 @@ import com.example.minosskytracker.ui.theme.MINOSSkyTrackerTheme
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -97,14 +103,20 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MinosHomeScreen() {
-    val controller = remember { MotionAnalyzerController() }
+    val context = LocalContext.current
+    val controller = remember { MotionAnalyzerController(context.applicationContext) }
+    val zoomController = remember { CameraZoomController(context.applicationContext) }
 
     DisposableEffect(Unit) {
-        onDispose { controller.shutdown() }
+        onDispose {
+            controller.shutdown()
+            zoomController.detach()
+        }
     }
 
     val motion by controller.uiState.collectAsStateWithLifecycle()
     val sensitivity by controller.sensitivity.collectAsStateWithLifecycle()
+    val zoom by zoomController.state.collectAsStateWithLifecycle()
     val textMeasurer = rememberTextMeasurer()
 
     var cameraPanelSize by remember { mutableStateOf(IntSize.Zero) }
@@ -173,11 +185,28 @@ fun MinosHomeScreen() {
     } else {
         emptyList()
     }
+    val unclassifiedMotion = if (framesFresh) motion.unclassifiedMotion else emptyList()
     val targetCount = if (framesFresh) motion.confirmedTargetCount else 0
     val selectedTrackId = motion.selectedTrackId
     val trackingLocked = selectedTrackId != null
     val displayFps = if (framesFresh) motion.fps else 0f
     val displayMotion = if (framesFresh) motion.motionLevelPercent else 0f
+    val aiStatus = motion.aiStatus
+    val aiStatusLabel = when (aiStatus) {
+        AiStatus.ACTIVE -> "ACTIVE"
+        AiStatus.LOADING -> "LOADING"
+        AiStatus.UNAVAILABLE -> "UNAVAILABLE"
+    }
+    val aiStatusColor = when (aiStatus) {
+        AiStatus.ACTIVE -> MinosGreen
+        AiStatus.LOADING, AiStatus.UNAVAILABLE -> WarningAmber
+    }
+    val zoomText = if (zoom.supported) formatZoomRatio(zoom.currentZoom) else "N/A"
+    val zoomRangeText = if (zoom.supported) {
+        "SUPPORTED ${formatZoomRatio(zoom.minZoom)} – ${formatZoomRatio(zoom.maxZoom)}"
+    } else {
+        "ZOOM NOT SUPPORTED BY CAMERA"
+    }
 
     Column(
         modifier = Modifier
@@ -267,6 +296,7 @@ fun MinosHomeScreen() {
         ) {
             CameraPermissionPreview(
                 controller = controller,
+                zoomController = zoomController,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -291,13 +321,17 @@ fun MinosHomeScreen() {
                     )
                 }
 
-                // Persistent track overlays mapped onto the centre-cropped preview.
-                if (framesFresh && visibleTracks.isNotEmpty()) {
+                // Diagnostic Phase 2A motion regions that are not recognised AI objects,
+                // then persistent AI object tracks mapped onto the centre-cropped preview.
+                if (framesFresh && (visibleTracks.isNotEmpty() || unclassifiedMotion.isNotEmpty())) {
                     val preview = cropPreviewMapping(
                         containerWidth = size.width,
                         containerHeight = size.height,
                         previewAspect = motion.frameAspect.coerceIn(0.2f, 5f)
                     )
+                    for (motionRegion in unclassifiedMotion) {
+                        drawUnclassifiedMotionOverlay(motionRegion, preview, textMeasurer)
+                    }
                     for (track in visibleTracks) {
                         if (track.id != selectedTrackId) {
                             drawTrackOverlay(track, false, preview, textMeasurer)
@@ -353,14 +387,23 @@ fun MinosHomeScreen() {
                 )
             }
 
-            Text(
-                text = if (cameraActive) "CAMERA  /  ACTIVE" else "CAMERA  /  NO SIGNAL",
-                color = if (cameraActive) MinosGreen else WarningAmber,
-                fontSize = 10.sp,
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-            )
+            ) {
+                Text(
+                    text = if (cameraActive) "CAMERA  /  ACTIVE" else "CAMERA  /  NO SIGNAL",
+                    color = if (cameraActive) MinosGreen else WarningAmber,
+                    fontSize = 10.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "AI  /  $aiStatusLabel",
+                    color = aiStatusColor,
+                    fontSize = 9.sp
+                )
+            }
 
             if (showLowConfidence) {
                 Text(
@@ -383,7 +426,7 @@ fun MinosHomeScreen() {
             )
 
             Text(
-                text = "ZOOM  1.0x",
+                text = "ZOOM  $zoomText",
                 color = MutedGreen,
                 fontSize = 9.sp,
                 modifier = Modifier
@@ -471,6 +514,15 @@ fun MinosHomeScreen() {
                 )
             }
 
+            if (unclassifiedMotion.isNotEmpty()) {
+                Text(
+                    text = String.format(Locale.US, "UNCLASSIFIED MOTION  %02d", unclassifiedMotion.size),
+                    color = WarningAmber,
+                    fontSize = 8.sp,
+                    modifier = Modifier.align(Alignment.BottomStart)
+                )
+            }
+
             Text(
                 text = String.format(Locale.US, "%02d TARGETS", targetCount),
                 color = MinosGreen,
@@ -502,7 +554,7 @@ fun MinosHomeScreen() {
             StatTile(
                 modifier = Modifier.weight(1f),
                 label = "ZOOM",
-                value = "1.0x"
+                value = zoomText
             )
         }
 
@@ -518,8 +570,25 @@ fun MinosHomeScreen() {
 
             StatTile(
                 modifier = Modifier.weight(1f),
+                label = "AI",
+                value = aiStatusLabel,
+                valueFontSize = 12.sp,
+                subValue = if (aiStatus == AiStatus.ACTIVE) {
+                    String.format(Locale.US, "%.0f ms  •  %.1f Hz", motion.aiInferenceMs, motion.aiFps)
+                } else {
+                    null
+                }
+            )
+
+            StatTile(
+                modifier = Modifier.weight(1f),
                 label = "MOTION",
-                value = String.format(Locale.US, "%.1f%%", displayMotion)
+                value = String.format(Locale.US, "%.1f%%", displayMotion),
+                subValue = if (unclassifiedMotion.isNotEmpty()) {
+                    String.format(Locale.US, "UNCLASS %02d", unclassifiedMotion.size)
+                } else {
+                    null
+                }
             )
         }
 
@@ -587,6 +656,60 @@ fun MinosHomeScreen() {
             color = MutedGreen,
             fontSize = 8.sp
         )
+
+        Text(
+            text = "CAMERA ZOOM",
+            color = MutedGreen,
+            fontSize = 9.sp,
+            letterSpacing = 1.sp
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ControlButton(
+                modifier = Modifier.weight(1f),
+                label = "ZOOM -",
+                primary = false,
+                enabled = zoom.supported
+            ) {
+                zoomController.zoomOut()
+            }
+
+            ControlButton(
+                modifier = Modifier.weight(1f),
+                label = "RESET 1.0x",
+                primary = false,
+                enabled = zoom.supported
+            ) {
+                zoomController.resetZoom()
+            }
+
+            ControlButton(
+                modifier = Modifier.weight(1f),
+                label = "ZOOM +",
+                primary = false,
+                enabled = zoom.supported
+            ) {
+                zoomController.zoomIn()
+            }
+        }
+
+        Text(
+            text = zoomRangeText,
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
+
+        val aiErrorText = motion.aiError
+        if (aiStatus == AiStatus.UNAVAILABLE && !aiErrorText.isNullOrBlank()) {
+            Text(
+                text = "AI ERROR  •  ${aiErrorText.uppercase(Locale.US)}",
+                color = WarningAmber,
+                fontSize = 8.sp
+            )
+        }
 
         Text(
             text = "MINOS  •  LOCAL OPTICAL PROCESSING  •  BUILD 0.1",
@@ -727,9 +850,38 @@ private fun DrawScope.drawTrackOverlay(
     val label = buildString {
         if (selected) append("LOCK ")
         append('T').append(formatTrackId(track.id))
+        val objectLabel = track.label
+        if (!objectLabel.isNullOrBlank()) {
+            append(' ').append(objectLabel)
+            append(' ').append(String.format(Locale.US, "%d%%", (track.confidence * 100f).roundToInt()))
+        }
         if (!confirmed) append(" PRED")
     }
     drawTrackLabel(label, baseColor, left, top, textMeasurer)
+}
+
+/** Draw a Phase 2A motion region that is not a recognised AI object. */
+private fun DrawScope.drawUnclassifiedMotionOverlay(
+    detection: MotionDetection,
+    preview: PreviewMapping,
+    textMeasurer: TextMeasurer
+) {
+    val left = preview.offsetX + (detection.centerX - detection.widthNorm / 2f) * preview.width
+    val top = preview.offsetY + (detection.centerY - detection.heightNorm / 2f) * preview.height
+    val boxW = detection.widthNorm * preview.width
+    val boxH = detection.heightNorm * preview.height
+    if (left + boxW < 0f || top + boxH < 0f || left > size.width || top > size.height) return
+    val color = WarningAmber.copy(alpha = 0.55f)
+    drawRect(
+        color = color,
+        topLeft = Offset(left, top),
+        size = Size(boxW, boxH),
+        style = Stroke(
+            width = 1.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx()), 0f)
+        )
+    )
+    drawTrackLabel("UNCLASSIFIED MOTION", color, left, top, textMeasurer)
 }
 
 private fun DrawScope.drawTrackLabel(
@@ -856,6 +1008,8 @@ private fun DrawScope.drawRadarTrack(
     val label = buildString {
         if (selected) append("LOCK ")
         append('T').append(formatTrackId(track.id))
+        val objectLabel = track.label
+        if (!objectLabel.isNullOrBlank()) append(' ').append(objectLabel)
     }
     val layout = textMeasurer.measure(
         text = AnnotatedString(label),
@@ -905,7 +1059,8 @@ fun StatTile(
     modifier: Modifier = Modifier,
     label: String,
     value: String,
-    subValue: String? = null
+    subValue: String? = null,
+    valueFontSize: TextUnit = 17.sp
 ) {
     Column(
         modifier = modifier
@@ -925,7 +1080,7 @@ fun StatTile(
         Text(
             text = value,
             color = MinosGreen,
-            fontSize = 17.sp,
+            fontSize = valueFontSize,
             fontWeight = FontWeight.Bold
         )
 
@@ -946,12 +1101,13 @@ fun ControlButton(
     modifier: Modifier = Modifier,
     label: String,
     primary: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
-    val buttonColor = if (primary) {
-        Color(0xFF16452A)
-    } else {
-        Color(0xFF142019)
+    val buttonColor = when {
+        !enabled -> Color(0xFF101A15)
+        primary -> Color(0xFF16452A)
+        else -> Color(0xFF142019)
     }
 
     Box(
@@ -960,12 +1116,12 @@ fun ControlButton(
             .clip(RoundedCornerShape(8.dp))
             .background(buttonColor)
             .border(1.dp, BorderGreen, RoundedCornerShape(8.dp))
-            .clickable { onClick() },
+            .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = MinosGreen,
+            color = if (enabled) MinosGreen else MutedGreen.copy(alpha = 0.5f),
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.5.sp
@@ -1006,6 +1162,7 @@ fun SensitivityButton(
 @Composable
 fun CameraPermissionPreview(
     controller: MotionAnalyzerController,
+    zoomController: CameraZoomController,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1027,7 +1184,7 @@ fun CameraPermissionPreview(
         }
 
     if (hasPermission) {
-        CameraFeed(controller, modifier)
+        CameraFeed(controller, zoomController, modifier)
     } else {
         Box(
             modifier = modifier
@@ -1070,6 +1227,7 @@ fun CameraPermissionPreview(
 @Composable
 fun CameraFeed(
     controller: MotionAnalyzerController,
+    zoomController: CameraZoomController,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1122,11 +1280,12 @@ fun CameraFeed(
             val session = SessionConfig(preview, imageAnalysis)
             sessionConfig = session
 
-            cameraProvider.bindToLifecycle(
+            val camera = cameraProvider.bindToLifecycle(
                 lifecycleOwner,
                 CameraSelector.DEFAULT_BACK_CAMERA,
                 session
             )
+            zoomController.attach(camera, lifecycleOwner)
             controller.onCameraActive()
 
             // Keep the camera running while this screen is active.
@@ -1151,6 +1310,7 @@ fun CameraFeed(
             if (provider != null && session != null) {
                 provider.unbind(session)
             }
+            zoomController.detach()
             controller.onCameraStopped()
         }
     }

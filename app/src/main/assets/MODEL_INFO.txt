@@ -1,0 +1,18 @@
+MINOS Phase 2C object detection model
+=====================================
+
+File:        yolov8n.onnx
+Size:        12,824,164 bytes (12.23 MiB)
+SHA-256:     287c33fcd01a8b53a192451e16d1a29825fcb92f9967766a8955c188decdd975
+Format:      ONNX, IR version 8, opset 17
+Producer:    PyTorch 2.14.0 / Ultralytics 8.4.153
+Task:        detect (YOLOv8n, COCO 80 classes)
+Input:       images [1, 3, 640, 640] float32, RGB, values 0..1
+Output:      output0 [1, 84, 8400] float32 (xc, yc, w, h, 80 class scores)
+Metadata:    description = "Ultralytics YOLOv8n model trained on coco.yaml"
+License:     AGPL-3.0 License (https://ultralytics.com/license)
+Source:      Original MINOS Python project expects models/yolov8n.onnx
+             (download script: huggingface.co/Kalray/yolov8, SpotLab/YOLOv8Detection,
+             github.com/yoobright/yolo-onnx). The same file was present in the local
+             ShipTracker project and is reused here unchanged.
+Runtime:     ONNX Runtime for Android 1.30.0 (com.microsoft.onnxruntime:onnxruntime-android)

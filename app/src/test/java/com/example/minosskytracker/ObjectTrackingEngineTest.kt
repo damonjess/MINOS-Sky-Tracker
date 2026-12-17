@@ -264,12 +264,12 @@ class ObjectTrackingEngineTest {
             finalResult = result
             val elapsed = t - lastObservedAt
             val track = result.tracks.firstOrNull { it.id == id }
-            if (elapsed <= 520L) {
+            if (elapsed <= 1120L) {
                 assertNotNull("track must still exist at ${elapsed}ms", track)
                 assertEquals("track must still coast at ${elapsed}ms", TrackStatus.COASTING, track!!.status)
                 sawCoasting = true
             }
-            if (elapsed in 620L..1000L) {
+            if (elapsed in 1280L..2480L) {
                 assertNotNull("track must be LOST, not expired, at ${elapsed}ms", track)
                 assertEquals("track must be LOST at ${elapsed}ms", TrackStatus.LOST, track!!.status)
                 assertFalse("LOST track is not displayed", track.isDisplayable)
@@ -289,7 +289,7 @@ class ObjectTrackingEngineTest {
         assertTrue("coasting was observed", sawCoasting)
         assertTrue("LOST state was observed", sawLost)
         assertTrue("track was removed", removed)
-        assertTrue("expiry at about 1.5-2 s, was ${expiredAtMs}ms", expiredAtMs in 1600L..2000L)
+        assertTrue("expiry at about 2.4-2.8 s, was ${expiredAtMs}ms", expiredAtMs in 2400L..2800L)
         assertEquals(0, finalResult!!.tracks.size)
     }
 
@@ -532,9 +532,9 @@ class ObjectTrackingEngineTest {
                 assertTrue(result.tracks.all { it.status == TrackStatus.CONFIRMED })
             }
         }
-        // The second target disappears until it is LOST (~640 ms after its last hit).
+        // The second target disappears until it is LOST (~1.3 s after its last hit).
         var last: TrackingFrameResult? = null
-        repeat(8) {
+        repeat(16) {
             last = update(engine, listOf(det(0.2f, 0.5f, w = 0.10f, h = 0.10f)), t)
             t += frameMs
         }
@@ -666,14 +666,14 @@ class ObjectTrackingEngineTest {
         assertEquals(id, result.selectedTrackId)
         assertNull(result.lockLostTrackId)
 
-        // Now the target disappears for good. The lock releases at LOST (~600 ms).
+        // Now the target disappears for good. The lock releases at LOST (~1.2 s).
         val lastObservedAt = t - frameMs
         var releasedAtMs = -1L
         repeat(30) {
             result = update(engine, emptyList(), t)
             val elapsed = t - lastObservedAt
             val track = result.tracks.firstOrNull { it.id == id }
-            if (elapsed <= 560L) {
+            if (elapsed <= 1120L) {
                 assertNotNull("track still coasting at ${elapsed}ms", track)
                 assertEquals(id, result.selectedTrackId)
                 assertNull(result.lockLostTrackId)
@@ -685,7 +685,7 @@ class ObjectTrackingEngineTest {
             }
             t += frameMs
         }
-        assertTrue("lock released at LOST, was ${releasedAtMs}ms", releasedAtMs in 600L..1000L)
+        assertTrue("lock released at LOST, was ${releasedAtMs}ms", releasedAtMs in 1200L..1600L)
     }
 
     @Test
@@ -698,7 +698,7 @@ class ObjectTrackingEngineTest {
             t += frameMs
         }
         var sawLost = false
-        repeat(10) {
+        repeat(16) {
             val result = update(engine, emptyList(), t)
             if (result.tracks.single().status == TrackStatus.LOST) sawLost = true
             t += frameMs

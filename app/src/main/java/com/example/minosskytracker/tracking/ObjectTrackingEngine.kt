@@ -1,6 +1,5 @@
 package com.example.minosskytracker.tracking
 
-import com.example.minosskytracker.motion.MotionDetection
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -9,7 +8,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Persistent multi-object tracker for the real Phase 2A motion detections.
+ * Persistent multi-object tracker. In Phase 2C it tracks on-device AI object detections;
+ * Phase 2A motion detections can still be passed for diagnostic tracking/tests.
  *
  * Per processed frame:
  *  1. Expire tracks that are already past the expiry timeout.
@@ -43,6 +43,8 @@ class ObjectTrackingEngine(
         var consecutiveMissed: Int,
         var framesTracked: Int,
         var confidence: Float,
+        var classId: Int?,
+        var label: String?,
         var widthNorm: Float,
         var heightNorm: Float,
         var lastObservedCenterX: Float,
@@ -76,13 +78,13 @@ class ObjectTrackingEngine(
     /**
      * Process one analysed frame.
      *
-     * @param detections real Phase 2A detections (normalised coordinates).
+     * @param detections AI or motion detections (normalised coordinates).
      * @param nowMs monotonic elapsed-realtime timestamp for this frame.
      * @param frameAspect upright analysis frame width / height.
      */
     @Synchronized
     fun update(
-        detections: List<MotionDetection>,
+        detections: List<TrackObservation>,
         nowMs: Long,
         frameAspect: Float
     ): TrackingFrameResult {
@@ -384,6 +386,50 @@ class ObjectTrackingEngine(
     }
 
     /**
+     * Project all live tracks to [nowMs] without changing observations, misses or statuses.
+     * Used between AI inference frames so the UI shows smooth Kalman-predicted boxes.
+     */
+    @Synchronized
+    fun predictOnly(nowMs: Long): TrackingFrameResult {
+        if (tracks.isEmpty()) {
+            return TrackingFrameResult(selectedTrackId = selectedTrackId)
+        }
+        val dtSeconds = if (lastUpdateMs == Long.MIN_VALUE) {
+            0f
+        } else {
+            (nowMs - lastUpdateMs).coerceIn(0L, MAX_PREDICT_GAP_MS) / 1000f
+        }
+        var confirmedTargets = 0
+        var tentative = 0
+        var coasting = 0
+        var lost = 0
+        val list = ArrayList<TrackedObject>(tracks.size)
+        for (track in tracks) {
+            when (track.status) {
+                TrackStatus.CONFIRMED -> confirmedTargets++
+                TrackStatus.COASTING -> {
+                    confirmedTargets++
+                    coasting++
+                }
+                TrackStatus.TENTATIVE -> tentative++
+                TrackStatus.LOST -> lost++
+                TrackStatus.EXPIRED -> Unit
+            }
+            val projectedX = track.kalman.x + track.kalman.vx * dtSeconds
+            val projectedY = track.kalman.y + track.kalman.vy * dtSeconds
+            list.add(snapshot(track, projectedX, projectedY, track.kalman.x, track.kalman.y))
+        }
+        return TrackingFrameResult(
+            tracks = list,
+            confirmedTargetCount = confirmedTargets,
+            tentativeCount = tentative,
+            coastingCount = coasting,
+            lostCount = lost,
+            selectedTrackId = selectedTrackId
+        )
+    }
+
+    /**
      * Lock the confirmed track nearest to the centre reticle, if it lies inside the
      * reticle radius. Only CONFIRMED tracks (fresh observations, not predictions) with
      * enough confidence are suitable. Returns the existing selection if already locked.
@@ -453,11 +499,12 @@ class ObjectTrackingEngine(
     @Synchronized
     fun selectedTrackId(): Long? = selectedTrackId
 
-    private fun applyObservation(track: Track, det: MotionDetection, nowMs: Long) {
+    private fun applyObservation(track: Track, det: TrackObservation, nowMs: Long) {
         val oldStatus = track.status
         val gapMs = nowMs - track.lastObservationMs
         val wasLost = oldStatus == TrackStatus.LOST
         val wasReacquired = oldStatus == TrackStatus.COASTING || oldStatus == TrackStatus.LOST
+        val previousConfidence = track.confidence
 
         track.kalman.update(det.centerX, det.centerY)
         val sizeAlpha = config.sizeSmoothingAlpha.coerceIn(0.05f, 1f)
@@ -466,6 +513,16 @@ class ObjectTrackingEngine(
         val confAlpha = config.confidenceSmoothingAlpha.coerceIn(0.05f, 1f)
         track.confidence = (track.confidence * (1f - confAlpha) + det.confidence * confAlpha)
             .coerceIn(MIN_CONFIDENCE, 1f)
+        if (det.classId != null) {
+            val currentClass = track.classId
+            if (currentClass == null ||
+                currentClass == det.classId ||
+                det.confidence >= previousConfidence + config.classSwitchConfidenceMargin
+            ) {
+                track.classId = det.classId
+                track.label = det.label
+            }
+        }
         track.observationCount++
         track.consecutiveMissed = 0
         track.lastObservationMs = nowMs
@@ -524,7 +581,7 @@ class ObjectTrackingEngine(
      * Cost of matching one track to one detection. Lower is better.
      * Returns [Float.POSITIVE_INFINITY] when the detection is outside the distance gate.
      */
-    private fun associationCost(track: Track, det: MotionDetection, nowMs: Long): Float {
+    private fun associationCost(track: Track, det: TrackObservation, nowMs: Long): Float {
         val aspect = frameAspect
         val predictedX = track.kalman.x
         val predictedY = track.kalman.y
@@ -567,6 +624,10 @@ class ObjectTrackingEngine(
             0.60f * distanceCost + 0.40f * overlapCost
         }
 
+        // Prefer the same object class; a different class must be clearly better.
+        if (track.classId != null && det.classId != null && track.classId != det.classId) {
+            cost += config.classMismatchPenalty
+        }
         // A LOST track must be clearly reacquired, not grabbed by unrelated motion.
         if (track.status == TrackStatus.LOST) cost += config.lostReacquirePenalty
         return cost
@@ -592,7 +653,7 @@ class ObjectTrackingEngine(
         return if (union <= 1e-9f) 0f else (intersection / union).coerceIn(0f, 1f)
     }
 
-    private fun createTrack(det: MotionDetection, nowMs: Long): Track {
+    private fun createTrack(det: TrackObservation, nowMs: Long): Track {
         val kalman = KalmanTracker(config.processNoise, config.measurementNoise)
         kalman.initialize(det.centerX, det.centerY)
         val trail = ArrayDeque<TrackPoint>(config.maxTrailPoints)
@@ -607,6 +668,8 @@ class ObjectTrackingEngine(
             consecutiveMissed = 0,
             framesTracked = 1,
             confidence = det.confidence.coerceIn(MIN_CONFIDENCE, 1f),
+            classId = det.classId,
+            label = det.label,
             widthNorm = det.widthNorm,
             heightNorm = det.heightNorm,
             lastObservedCenterX = det.centerX,
@@ -632,7 +695,13 @@ class ObjectTrackingEngine(
         return track
     }
 
-    private fun snapshot(track: Track): TrackedObject {
+    private fun snapshot(
+        track: Track,
+        centerX: Float = track.kalman.x,
+        centerY: Float = track.kalman.y,
+        previousX: Float = track.previousCenterX,
+        previousY: Float = track.previousCenterY
+    ): TrackedObject {
         val aspect = frameAspect
         val velocityXPhys = track.kalman.vx * aspect
         val velocityYPhys = track.kalman.vy
@@ -653,10 +722,10 @@ class ObjectTrackingEngine(
         return TrackedObject(
             id = track.id,
             status = track.status,
-            centerX = track.kalman.x,
-            centerY = track.kalman.y,
-            previousCenterX = track.previousCenterX,
-            previousCenterY = track.previousCenterY,
+            centerX = centerX,
+            centerY = centerY,
+            previousCenterX = previousX,
+            previousCenterY = previousY,
             widthNorm = track.widthNorm,
             heightNorm = track.heightNorm,
             velocityX = track.kalman.vx,
@@ -668,6 +737,8 @@ class ObjectTrackingEngine(
             missedObservations = track.missedObservations,
             consecutiveMissed = track.consecutiveMissed,
             confidence = track.confidence,
+            classId = track.classId,
+            label = track.label,
             trail = ArrayList(track.trail),
             lastObservedCenterX = track.lastObservedCenterX,
             lastObservedCenterY = track.lastObservedCenterY,

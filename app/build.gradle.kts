@@ -34,6 +34,9 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += "onnx"
+    }
 }
 
 dependencies {
@@ -59,4 +62,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.7.0")
     implementation("androidx.camera:camera-compose:1.7.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+
+    // MINOS Phase 2C on-device AI inference
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
 }
