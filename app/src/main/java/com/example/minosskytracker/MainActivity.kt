@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,6 +60,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.minosskytracker.ai.AiStatus
 import com.example.minosskytracker.camera.CameraZoomController
+import com.example.minosskytracker.camera.CameraZoomState
+import com.example.minosskytracker.camera.canZoomIn
+import com.example.minosskytracker.camera.canZoomOut
 import com.example.minosskytracker.camera.formatZoomRatio
 import com.example.minosskytracker.motion.MotionAnalyzerController
 import com.example.minosskytracker.motion.MotionDetection
@@ -212,11 +217,6 @@ fun MinosHomeScreen() {
         AiStatus.LOADING, AiStatus.UNAVAILABLE -> WarningAmber
     }
     val zoomText = if (zoom.supported) formatZoomRatio(zoom.currentZoom) else "N/A"
-    val zoomRangeText = if (zoom.supported) {
-        "SUPPORTED ${formatZoomRatio(zoom.minZoom)} – ${formatZoomRatio(zoom.maxZoom)}"
-    } else {
-        "ZOOM NOT SUPPORTED BY CAMERA"
-    }
 
     Column(
         modifier = Modifier
@@ -366,6 +366,15 @@ fun MinosHomeScreen() {
                     .padding(12.dp)
             )
         }
+
+        // CAMERA ZOOM CONTROLS (directly below the live camera viewer)
+        CameraZoomControls(
+            zoom = zoom,
+            onZoomOut = { zoomController.zoomOut() },
+            onZoomIn = { zoomController.zoomIn() },
+            onReset = { zoomController.resetZoom() },
+            onLinearZoomChange = { zoomController.setLinearZoom(it) }
+        )
 
         // RADAR SECTION
         SectionTitle("02  /  MOTION TRACKING", "CAMERA VIEW")
@@ -603,51 +612,6 @@ fun MinosHomeScreen() {
                 MotionSensitivity.MEDIUM -> "BALANCED DETECTION"
                 MotionSensitivity.HIGH -> "DETECTS SMALL MOTION  •  MORE FALSE POSITIVES"
             },
-            color = MutedGreen,
-            fontSize = 8.sp
-        )
-
-        Text(
-            text = "CAMERA ZOOM",
-            color = MutedGreen,
-            fontSize = 9.sp,
-            letterSpacing = 1.sp
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ControlButton(
-                modifier = Modifier.weight(1f),
-                label = "ZOOM -",
-                primary = false,
-                enabled = zoom.supported
-            ) {
-                zoomController.zoomOut()
-            }
-
-            ControlButton(
-                modifier = Modifier.weight(1f),
-                label = "RESET 1.0x",
-                primary = false,
-                enabled = zoom.supported
-            ) {
-                zoomController.resetZoom()
-            }
-
-            ControlButton(
-                modifier = Modifier.weight(1f),
-                label = "ZOOM +",
-                primary = false,
-                enabled = zoom.supported
-            ) {
-                zoomController.zoomIn()
-            }
-        }
-
-        Text(
-            text = zoomRangeText,
             color = MutedGreen,
             fontSize = 8.sp
         )
@@ -1095,6 +1059,135 @@ private fun DrawScope.drawRadarTrack(
         size = Size(labelW, labelH)
     )
     drawText(layout, topLeft = Offset(labelX + pad, labelY + pad))
+}
+
+/**
+ * Compact zoom controls placed directly under the live camera viewer.
+ * The displayed ratio and slider follow CameraX's confirmed ZoomState only.
+ */
+@Composable
+private fun CameraZoomControls(
+    zoom: CameraZoomState,
+    onZoomOut: () -> Unit,
+    onZoomIn: () -> Unit,
+    onReset: () -> Unit,
+    onLinearZoomChange: (Float) -> Unit
+) {
+    val zoomText = if (zoom.supported) formatZoomRatio(zoom.currentZoom) else "N/A"
+    val zoomInEnabled = zoom.supported &&
+        canZoomIn(zoom.currentZoom, zoom.minZoom, zoom.maxZoom)
+    val zoomOutEnabled = zoom.supported &&
+        canZoomOut(zoom.currentZoom, zoom.minZoom, zoom.maxZoom)
+    var sliderValue by remember { mutableStateOf(0f) }
+    var sliderDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(zoom.linearZoom, zoom.supported, sliderDragging) {
+        if (!sliderDragging) sliderValue = zoom.linearZoom
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ControlButton(
+                modifier = Modifier
+                    .weight(0.8f)
+                    .height(40.dp),
+                label = "–",
+                primary = false,
+                enabled = zoomOutEnabled
+            ) {
+                onZoomOut()
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1.2f)
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Panel)
+                    .border(1.dp, BorderGreen, RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = zoomText,
+                    color = if (zoom.supported) MinosGreen else MutedGreen,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            ControlButton(
+                modifier = Modifier
+                    .weight(0.8f)
+                    .height(40.dp),
+                label = "+",
+                primary = false,
+                enabled = zoomInEnabled
+            ) {
+                onZoomIn()
+            }
+
+            ControlButton(
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(40.dp),
+                label = "RESET 1.0x",
+                primary = false,
+                enabled = zoom.supported
+            ) {
+                onReset()
+            }
+        }
+
+        if (zoom.supported) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = formatZoomRatio(zoom.minZoom),
+                    color = MutedGreen,
+                    fontSize = 8.sp
+                )
+
+                Slider(
+                    value = sliderValue.coerceIn(0f, 1f),
+                    onValueChange = { value ->
+                        sliderDragging = true
+                        sliderValue = value
+                        onLinearZoomChange(value)
+                    },
+                    onValueChangeFinished = { sliderDragging = false },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = MinosGreen,
+                        activeTrackColor = MinosGreen,
+                        inactiveTrackColor = BorderGreen,
+                        activeTickColor = Color.Transparent,
+                        inactiveTickColor = Color.Transparent
+                    )
+                )
+
+                Text(
+                    text = formatZoomRatio(zoom.maxZoom),
+                    color = MutedGreen,
+                    fontSize = 8.sp
+                )
+            }
+        } else {
+            Text(
+                text = "ZOOM NOT SUPPORTED BY CAMERA",
+                color = MutedGreen,
+                fontSize = 8.sp
+            )
+        }
+    }
 }
 
 @Composable

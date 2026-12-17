@@ -25,6 +25,7 @@ data class CameraZoomState(
 )
 
 const val ZOOM_STEP_FACTOR = 1.25f
+private const val ZOOM_LIMIT_EPSILON = 1e-3f
 
 fun nextZoomIn(current: Float, min: Float, max: Float): Float =
     (current * ZOOM_STEP_FACTOR).coerceIn(min, max)
@@ -33,6 +34,14 @@ fun nextZoomOut(current: Float, min: Float, max: Float): Float =
     (current / ZOOM_STEP_FACTOR).coerceIn(min, max)
 
 fun resetZoomRatio(min: Float, max: Float): Float = 1f.coerceIn(min, max)
+
+/** True when the camera reports a supported range and zoom can still increase. */
+fun canZoomIn(current: Float, min: Float, max: Float): Boolean =
+    max > min + ZOOM_LIMIT_EPSILON && current < max - ZOOM_LIMIT_EPSILON
+
+/** True when the camera reports a supported range and zoom can still decrease. */
+fun canZoomOut(current: Float, min: Float, max: Float): Boolean =
+    max > min + ZOOM_LIMIT_EPSILON && current > min + ZOOM_LIMIT_EPSILON
 
 /** Format an actual camera zoom ratio with enough digits to show the applied value. */
 fun formatZoomRatio(ratio: Float): String {
@@ -141,13 +150,46 @@ class CameraZoomController(context: Context) {
                         future.get()
                         Log.d(TAG, String.format(Locale.US, "applied request=%.3f", clamped))
                     } catch (error: Exception) {
-                        Log.w(TAG, "setZoomRatio failed", error)
+                        if (error.cause is CameraControl.OperationCanceledException) {
+                            Log.d(TAG, String.format(Locale.US, "request %.3f superseded", clamped))
+                        } else {
+                            Log.w(TAG, "setZoomRatio failed", error)
+                        }
                     }
                 },
                 mainExecutor
             )
         } catch (error: Exception) {
             Log.w(TAG, "setZoomRatio rejected", error)
+        }
+    }
+
+    /** Set the camera's linear zoom (0..1) from the compact slider. */
+    fun setLinearZoom(linearZoom: Float) {
+        val control = cameraControl ?: return
+        val s = _state.value
+        if (!s.supported) return
+        val clamped = linearZoom.coerceIn(0f, 1f)
+        try {
+            Log.d(TAG, String.format(Locale.US, "request linear=%.3f", clamped))
+            val future = control.setLinearZoom(clamped)
+            future.addListener(
+                {
+                    try {
+                        future.get()
+                        Log.d(TAG, String.format(Locale.US, "applied linear=%.3f", clamped))
+                    } catch (error: Exception) {
+                        if (error.cause is CameraControl.OperationCanceledException) {
+                            Log.d(TAG, String.format(Locale.US, "request linear=%.3f superseded", clamped))
+                        } else {
+                            Log.w(TAG, "setLinearZoom failed", error)
+                        }
+                    }
+                },
+                mainExecutor
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "setLinearZoom rejected", error)
         }
     }
 
