@@ -1,5 +1,7 @@
 package com.example.minosskytracker.motion
 
+import com.example.minosskytracker.tracking.TrackedObject
+
 /** Sensitivity presets that directly change the detection threshold and minimum region area. */
 enum class MotionSensitivity(
     val label: String,
@@ -78,5 +80,11 @@ data class MotionUiState(
     val sensitivity: MotionSensitivity = MotionSensitivity.MEDIUM,
     val analyzedFrames: Long = 0L,
     val appliedShiftX: Float = 0f,
-    val appliedShiftY: Float = 0f
+    val appliedShiftY: Float = 0f,
+    // Phase 2B persistent tracking state.
+    val tracks: List<TrackedObject> = emptyList(),
+    val confirmedTargetCount: Int = 0,
+    val selectedTrackId: Long? = null,
+    /** Latched until a new lock is acquired or released; drives the lock-lost message. */
+    val lockLostTrackId: Long? = null
 )

@@ -1,0 +1,131 @@
+package com.example.minosskytracker.tracking
+
+import kotlin.math.hypot
+
+/** Lifecycle states of a persistent track. */
+enum class TrackStatus {
+    /** Newly detected, not yet confirmed. Never drawn as a target. */
+    TENTATIVE,
+
+    /** Confirmed and observed in the latest frame. Drawn as a solid box. */
+    CONFIRMED,
+
+    /** Temporarily missed, still predicted by the Kalman filter. Drawn as a dashed box. */
+    COASTING,
+
+    /** Missing for too long; no longer drawn, kept until the expiry timeout. */
+    LOST,
+
+    /** Removed from active tracking. */
+    EXPIRED
+}
+
+/** One point of a target's observed movement history (normalised frame coordinates). */
+data class TrackPoint(val x: Float, val y: Float)
+
+/**
+ * Immutable snapshot of one tracked object for the UI and tests.
+ *
+ * [centerX]/[centerY] and the box size are the smoothed current estimate. While
+ * [status] is [TrackStatus.COASTING] these are predicted values, NOT a fresh
+ * observation: use [lastObservedCenterX]/[lastObservedCenterY] and
+ * [lastObservationMs] to see the last real detection.
+ */
+data class TrackedObject(
+    val id: Long,
+    val status: TrackStatus,
+    val centerX: Float,
+    val centerY: Float,
+    val previousCenterX: Float,
+    val previousCenterY: Float,
+    val widthNorm: Float,
+    val heightNorm: Float,
+    /** Estimated velocity in normalised frame widths per second. */
+    val velocityX: Float,
+    /** Estimated velocity in normalised frame heights per second. */
+    val velocityY: Float,
+    /** 0 = right, 90 = down in screen coordinates. Null when the motion is unclear. */
+    val directionDegrees: Float?,
+    /** Elapsed-realtime timestamp of the last real observation. */
+    val lastObservationMs: Long,
+    val firstSeenMs: Long,
+    /** Number of frames where a real detection was associated with this track. */
+    val observationCount: Int,
+    /** Number of frames where no detection was associated with this track. */
+    val missedObservations: Int,
+    val consecutiveMissed: Int,
+    val confidence: Float,
+    /** History of smoothed positions recorded only on real observations. */
+    val trail: List<TrackPoint>,
+    val lastObservedCenterX: Float,
+    val lastObservedCenterY: Float,
+    val lastObservedWidthNorm: Float,
+    val lastObservedHeightNorm: Float
+) {
+    /** Speed in normalised frame units per second (root sum of squares of velocity). */
+    val speedPerSecond: Float get() = hypot(velocityX, velocityY)
+
+    /** True when the box is a coasting prediction rather than a fresh observation. */
+    val isPredicted: Boolean get() = status == TrackStatus.COASTING
+
+    /** Confirmed targets and coasting predictions are shown; tentative and lost are not. */
+    val isDisplayable: Boolean
+        get() = status == TrackStatus.CONFIRMED || status == TrackStatus.COASTING
+}
+
+/** Tunable thresholds for confirmation, association, coasting, expiry and target lock. */
+data class TrackingConfig(
+    // Confirmation: 3 observations inside the first 5 processed frames.
+    val confirmHits: Int = 3,
+    val confirmWindowFrames: Int = 5,
+    val maxTentativeMisses: Int = 2,
+    // Coasting (~500-700 ms) and expiry (~1.5-2 s) without a fresh observation.
+    val coastMaxMs: Long = 600L,
+    val expireMs: Long = 1800L,
+    // Association gates and costs, measured in frame-height units.
+    val baseGateNorm: Float = 0.12f,
+    val sizeGateFactor: Float = 0.60f,
+    val gateGrowthPerSecond: Float = 0.06f,
+    val maxGateNorm: Float = 0.40f,
+    val maxAssociationCost: Float = 0.86f,
+    val lostReacquirePenalty: Float = 0.22f,
+    // Smoothing.
+    val sizeSmoothingAlpha: Float = 0.35f,
+    val confidenceSmoothingAlpha: Float = 0.35f,
+    val minDetectionConfidence: Float = 0.06f,
+    // Rendering limits.
+    val maxTracks: Int = 24,
+    val maxTentativeTracks: Int = 12,
+    val maxNewTracksPerFrame: Int = 4,
+    val maxTrailPoints: Int = 14,
+    val trailMinStepNorm: Float = 0.006f,
+    // Target lock around the centre reticle (frame-height units).
+    val reticleRadiusNorm: Float = 0.12f,
+    val minLockConfidence: Float = 0.12f,
+    // Kalman filter.
+    val processNoise: Float = KalmanTracker.DEFAULT_PROCESS_NOISE,
+    val measurementNoise: Float = KalmanTracker.DEFAULT_MEASUREMENT_NOISE
+)
+
+/** Result of the tracker for one processed frame. */
+data class TrackingFrameResult(
+    /** All active, non-expired tracks (tentative, confirmed, coasting and lost). */
+    val tracks: List<TrackedObject> = emptyList(),
+    /** Confirmed active targets: CONFIRMED plus COASTING. Shown as TARGETS. */
+    val confirmedTargetCount: Int = 0,
+    val tentativeCount: Int = 0,
+    val coastingCount: Int = 0,
+    val lostCount: Int = 0,
+    /** Tracks that reached EXPIRED and were removed on this frame. */
+    val expiredTrackIds: List<Long> = emptyList(),
+    val selectedTrackId: Long? = null,
+    /** Set on the frame where an automatic lock release happened because the target was lost. */
+    val lockLostTrackId: Long? = null
+)
+
+/** Outcome of pressing CAPTURE TARGET / RELEASE TARGET. */
+sealed class TargetLockOutcome {
+    data class Locked(val trackId: Long) : TargetLockOutcome()
+    data class Released(val trackId: Long) : TargetLockOutcome()
+    object NoTarget : TargetLockOutcome()
+}

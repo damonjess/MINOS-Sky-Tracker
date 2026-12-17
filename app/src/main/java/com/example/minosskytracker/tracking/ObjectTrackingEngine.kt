@@ -1,0 +1,760 @@
+package com.example.minosskytracker.tracking
+
+import com.example.minosskytracker.motion.MotionDetection
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Persistent multi-object tracker for the real Phase 2A motion detections.
+ *
+ * Per processed frame:
+ *  1. Expire tracks that are already past the expiry timeout.
+ *  2. Predict every live track to the frame time with its [KalmanTracker].
+ *  3. Build an association cost matrix using predicted-centre distance, bounding-box
+ *     overlap (IoU) and movement-direction consistency, with distance gates.
+ *  4. Solve the assignment optimally with the Hungarian algorithm.
+ *  5. Update matched tracks (Kalman correction, size smoothing, trail, confidence) and
+ *     move missed tracks CONFIRMED -> COASTING -> LOST -> EXPIRED by elapsed time.
+ *  6. Start TENTATIVE tracks for unmatched detections (limited per frame).
+ *  7. Confirm TENTATIVE tracks after [TrackingConfig.confirmHits] observations inside
+ *     [TrackingConfig.confirmWindowFrames] frames; never show them before that.
+ *  8. Release the target lock if the selected track reaches LOST or expires.
+ *
+ * All public methods are synchronized: the analyzer thread calls [update] while the UI
+ * thread calls [requestTargetLock] and [releaseTarget]. Snapshots returned to the UI
+ * are immutable copies; the internal track objects are updated in place.
+ */
+class ObjectTrackingEngine(
+    private val config: TrackingConfig = TrackingConfig(),
+    private val log: (String) -> Unit = {}
+) {
+
+    private class Track(
+        val id: Long,
+        var status: TrackStatus,
+        val firstSeenMs: Long,
+        var lastObservationMs: Long,
+        var observationCount: Int,
+        var missedObservations: Int,
+        var consecutiveMissed: Int,
+        var framesTracked: Int,
+        var confidence: Float,
+        var widthNorm: Float,
+        var heightNorm: Float,
+        var lastObservedCenterX: Float,
+        var lastObservedCenterY: Float,
+        var lastObservedWidthNorm: Float,
+        var lastObservedHeightNorm: Float,
+        var previousCenterX: Float,
+        var previousCenterY: Float,
+        val kalman: KalmanTracker,
+        val trail: ArrayDeque<TrackPoint>
+    )
+
+    private val tracks = ArrayList<Track>()
+    private var nextTrackId = 1L
+    private var selectedTrackId: Long? = null
+    private var frameAspect = 0.75f
+    private var lastUpdateMs = Long.MIN_VALUE
+
+    // Reusable assignment buffers (max tracks 24 + max detections 24 = 48).
+    private val costMatrix = Array(MAX_ASSIGNMENT) { DoubleArray(MAX_ASSIGNMENT) }
+    private val hungarianU = DoubleArray(MAX_ASSIGNMENT + 1)
+    private val hungarianV = DoubleArray(MAX_ASSIGNMENT + 1)
+    private val hungarianP = IntArray(MAX_ASSIGNMENT + 1)
+    private val hungarianWay = IntArray(MAX_ASSIGNMENT + 1)
+    private val hungarianMinv = DoubleArray(MAX_ASSIGNMENT + 1)
+    private val hungarianUsed = BooleanArray(MAX_ASSIGNMENT + 1)
+    private val assignment = IntArray(MAX_ASSIGNMENT)
+    private val trackMatch = IntArray(MAX_TRACKS)
+    private val detectionMatched = BooleanArray(MAX_DETECTIONS)
+
+    /**
+     * Process one analysed frame.
+     *
+     * @param detections real Phase 2A detections (normalised coordinates).
+     * @param nowMs monotonic elapsed-realtime timestamp for this frame.
+     * @param frameAspect upright analysis frame width / height.
+     */
+    @Synchronized
+    fun update(
+        detections: List<MotionDetection>,
+        nowMs: Long,
+        frameAspect: Float
+    ): TrackingFrameResult {
+        this.frameAspect = if (frameAspect.isFinite() && frameAspect > 0f) {
+            frameAspect.coerceIn(0.2f, 5f)
+        } else {
+            DEFAULT_FRAME_ASPECT
+        }
+
+        val expiredIds = ArrayList<Long>(2)
+        var lockLost: Long? = null
+
+        // 1. Remove tracks that already passed the expiry timeout before this frame.
+        if (tracks.isNotEmpty()) {
+            val iterator = tracks.iterator()
+            while (iterator.hasNext()) {
+                val track = iterator.next()
+                if (nowMs - track.lastObservationMs > config.expireMs) {
+                    val wasTentative = track.status == TrackStatus.TENTATIVE
+                    iterator.remove()
+                    track.status = TrackStatus.EXPIRED
+                    if (wasTentative) {
+                        log(
+                            String.format(
+                                Locale.US,
+                                "dropped-tentative id=%d reason=stale-before-frame nowMs=%d",
+                                track.id,
+                                nowMs
+                            )
+                        )
+                        continue
+                    }
+                    if (track.id == selectedTrackId) lockLost = track.id
+                    expiredIds.add(track.id)
+                    log(
+                        String.format(
+                            Locale.US,
+                            "expired id=%d reason=stale-before-frame nowMs=%d",
+                            track.id,
+                            nowMs
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Predict all live tracks to this frame time.
+        val dtSeconds = if (lastUpdateMs == Long.MIN_VALUE) {
+            0f
+        } else {
+            (nowMs - lastUpdateMs).coerceIn(0L, MAX_PREDICT_GAP_MS) / 1000f
+        }
+        for (track in tracks) {
+            track.previousCenterX = track.kalman.x
+            track.previousCenterY = track.kalman.y
+            if (dtSeconds > 0f) track.kalman.predict(dtSeconds)
+            track.framesTracked++
+        }
+
+        val detectionCount = min(detections.size, MAX_DETECTIONS)
+        val trackCount = tracks.size
+        for (i in 0 until trackCount) trackMatch[i] = -1
+        for (j in 0 until detectionCount) detectionMatched[j] = false
+
+        // 3. Build the gated association cost matrix and 4. solve it optimally.
+        if (trackCount > 0 && detectionCount > 0) {
+            val size = trackCount + detectionCount
+            val unmatchedCost = (config.maxAssociationCost + 0.05f).toDouble()
+            val maxCost = config.maxAssociationCost
+            for (i in 0 until size) {
+                val row = costMatrix[i]
+                for (j in 0 until size) {
+                    row[j] = when {
+                        i < trackCount && j < detectionCount -> {
+                            if (detections[j].confidence < config.minDetectionConfidence) {
+                                DISALLOWED_COST
+                            } else {
+                                val cost = associationCost(tracks[i], detections[j], nowMs)
+                                if (cost <= maxCost) cost.toDouble() else DISALLOWED_COST
+                            }
+                        }
+                        i < trackCount || j < detectionCount -> unmatchedCost
+                        else -> 0.0
+                    }
+                }
+            }
+            solveAssignment(size)
+            val validCostLimit = DISALLOWED_COST * 0.5
+            for (i in 0 until trackCount) {
+                val col = assignment[i]
+                if (col in 0 until detectionCount && costMatrix[i][col] < validCostLimit) {
+                    trackMatch[i] = col
+                    detectionMatched[col] = true
+                }
+            }
+        }
+
+        // 5. Update matched tracks and advance missed tracks.
+        for (i in 0 until trackCount) {
+            val track = tracks[i]
+            val match = trackMatch[i]
+            if (match >= 0) {
+                applyObservation(track, detections[match], nowMs)
+            } else {
+                applyMiss(track)
+            }
+        }
+
+        // Confirmation windows and coasting / expiry timeouts.
+        val iterator = tracks.iterator()
+        while (iterator.hasNext()) {
+            val track = iterator.next()
+            val elapsed = nowMs - track.lastObservationMs
+            when (track.status) {
+                TrackStatus.TENTATIVE -> {
+                    if (track.observationCount >= config.confirmHits &&
+                        track.framesTracked <= config.confirmWindowFrames
+                    ) {
+                        track.status = TrackStatus.CONFIRMED
+                        log(
+                            String.format(
+                                Locale.US,
+                                "confirmed id=%d observations=%d frames=%d nowMs=%d",
+                                track.id,
+                                track.observationCount,
+                                track.framesTracked,
+                                nowMs
+                            )
+                        )
+                    } else if (track.framesTracked >= config.confirmWindowFrames ||
+                        track.consecutiveMissed > config.maxTentativeMisses
+                    ) {
+                        iterator.remove()
+                        track.status = TrackStatus.EXPIRED
+                        log(
+                            String.format(
+                                Locale.US,
+                                "dropped-tentative id=%d observations=%d frames=%d nowMs=%d",
+                                track.id,
+                                track.observationCount,
+                                track.framesTracked,
+                                nowMs
+                            )
+                        )
+                    }
+                }
+
+                TrackStatus.CONFIRMED -> Unit
+
+                TrackStatus.COASTING -> {
+                    if (elapsed > config.expireMs) {
+                        iterator.remove()
+                        track.status = TrackStatus.EXPIRED
+                        expiredIds.add(track.id)
+                        log(
+                            String.format(
+                                Locale.US,
+                                "expired id=%d lastObservationMs=%d nowMs=%d",
+                                track.id,
+                                track.lastObservationMs,
+                                nowMs
+                            )
+                        )
+                    } else if (elapsed > config.coastMaxMs) {
+                        track.status = TrackStatus.LOST
+                        track.confidence = (track.confidence * 0.5f).coerceAtLeast(MIN_CONFIDENCE)
+                        log(
+                            String.format(
+                                Locale.US,
+                                "lost id=%d elapsedMs=%d nowMs=%d",
+                                track.id,
+                                elapsed,
+                                nowMs
+                            )
+                        )
+                    }
+                }
+
+                TrackStatus.LOST -> {
+                    if (elapsed > config.expireMs) {
+                        iterator.remove()
+                        track.status = TrackStatus.EXPIRED
+                        expiredIds.add(track.id)
+                        log(
+                            String.format(
+                                Locale.US,
+                                "expired id=%d lastObservationMs=%d nowMs=%d",
+                                track.id,
+                                track.lastObservationMs,
+                                nowMs
+                            )
+                        )
+                    }
+                }
+
+                TrackStatus.EXPIRED -> iterator.remove()
+            }
+        }
+
+        // 6. Start tentative tracks for unmatched detections, with strict limits so a
+        // noisy frame cannot create dozens of targets.
+        var tentativeCount = 0
+        for (track in tracks) if (track.status == TrackStatus.TENTATIVE) tentativeCount++
+        var createdThisFrame = 0
+        val maxTracks = min(config.maxTracks, MAX_TRACKS)
+        val maxTentative = min(config.maxTentativeTracks, maxTracks)
+        for (j in 0 until detectionCount) {
+            if (detectionMatched[j]) continue
+            if (createdThisFrame >= config.maxNewTracksPerFrame) break
+            if (tentativeCount >= maxTentative) continue
+            val det = detections[j]
+            if (det.confidence < config.minDetectionConfidence) continue
+            if (tracks.size >= maxTracks) {
+                // Make room by dropping the oldest LOST track (never a visible or locked one).
+                var oldestLostIndex = -1
+                for (i in tracks.indices) {
+                    val candidate = tracks[i]
+                    if (candidate.status == TrackStatus.LOST && candidate.id != selectedTrackId) {
+                        oldestLostIndex = i
+                        break
+                    }
+                }
+                if (oldestLostIndex < 0) break
+                val evicted = tracks.removeAt(oldestLostIndex)
+                evicted.status = TrackStatus.EXPIRED
+                expiredIds.add(evicted.id)
+                log(
+                    String.format(
+                        Locale.US,
+                        "expired id=%d reason=evicted-for-new-track nowMs=%d",
+                        evicted.id,
+                        nowMs
+                    )
+                )
+            }
+            tracks.add(createTrack(det, nowMs))
+            tentativeCount++
+            createdThisFrame++
+        }
+
+        // 7. Validate the target lock. COASTING keeps the lock; LOST or removal releases it.
+        val selected = selectedTrackId
+        if (selected != null) {
+            val track = tracks.firstOrNull { it.id == selected }
+            val lostNow = track == null ||
+                track.status == TrackStatus.LOST ||
+                track.status == TrackStatus.EXPIRED
+            if (lostNow) {
+                selectedTrackId = null
+                if (lockLost == null) lockLost = selected
+                log(
+                    String.format(
+                        Locale.US,
+                        "lock-lost id=%d reason=%s nowMs=%d",
+                        selected,
+                        if (track == null) "removed" else "lost",
+                        nowMs
+                    )
+                )
+            }
+        }
+        lastUpdateMs = nowMs
+
+        // 8. Build immutable snapshots for the UI. Track IDs stay in ascending order.
+        var confirmedTargets = 0
+        var tentative = 0
+        var coasting = 0
+        var lost = 0
+        val snapshots: List<TrackedObject> = if (tracks.isEmpty()) {
+            emptyList()
+        } else {
+            val list = ArrayList<TrackedObject>(tracks.size)
+            for (track in tracks) {
+                when (track.status) {
+                    TrackStatus.CONFIRMED -> confirmedTargets++
+                    TrackStatus.COASTING -> {
+                        confirmedTargets++
+                        coasting++
+                    }
+                    TrackStatus.TENTATIVE -> tentative++
+                    TrackStatus.LOST -> lost++
+                    TrackStatus.EXPIRED -> Unit
+                }
+                list.add(snapshot(track))
+            }
+            list
+        }
+
+        return TrackingFrameResult(
+            tracks = snapshots,
+            confirmedTargetCount = confirmedTargets,
+            tentativeCount = tentative,
+            coastingCount = coasting,
+            lostCount = lost,
+            expiredTrackIds = if (expiredIds.isEmpty()) emptyList() else expiredIds,
+            selectedTrackId = selectedTrackId,
+            lockLostTrackId = lockLost
+        )
+    }
+
+    /**
+     * Lock the confirmed track nearest to the centre reticle, if it lies inside the
+     * reticle radius. Only CONFIRMED tracks (fresh observations, not predictions) with
+     * enough confidence are suitable. Returns the existing selection if already locked.
+     */
+    @Synchronized
+    fun requestTargetLock(reticleRadiusNorm: Float? = null): Long? {
+        selectedTrackId?.let { return it }
+        val aspect = frameAspect
+        val lockRadius = if (reticleRadiusNorm != null && reticleRadiusNorm.isFinite() && reticleRadiusNorm > 0f) {
+            reticleRadiusNorm.coerceIn(MIN_LOCK_RADIUS_NORM, 1f)
+        } else {
+            config.reticleRadiusNorm
+        }
+        var best: Track? = null
+        var bestDistance = Float.MAX_VALUE
+        for (track in tracks) {
+            if (track.status != TrackStatus.CONFIRMED) continue
+            if (track.consecutiveMissed != 0) continue
+            if (track.confidence < config.minLockConfidence) continue
+            val dx = (track.kalman.x - 0.5f) * aspect
+            val dy = track.kalman.y - 0.5f
+            val distance = hypot(dx, dy)
+            if (distance > lockRadius) continue
+            val better = best == null ||
+                distance < bestDistance - 1e-6f ||
+                (abs(distance - bestDistance) <= 1e-6f && track.confidence > best!!.confidence)
+            if (better) {
+                best = track
+                bestDistance = distance
+            }
+        }
+        val chosen = best ?: return null
+        selectedTrackId = chosen.id
+        log(String.format(Locale.US, "lock-acquired id=%d distance=%.3f", chosen.id, bestDistance))
+        return chosen.id
+    }
+
+    /** Release the current target lock. Returns the released track ID, or null. */
+    @Synchronized
+    fun releaseTarget(): Long? {
+        val id = selectedTrackId ?: return null
+        selectedTrackId = null
+        log(String.format(Locale.US, "lock-released id=%d", id))
+        return id
+    }
+
+    /**
+     * Clear all track state, for example when the camera stops or frames stop for a long
+     * time. The track ID counter is NOT reset, so IDs stay unique for the whole session.
+     * Returns the track ID that was locked before the reset, or null.
+     */
+    @Synchronized
+    fun reset(): Long? {
+        val released = selectedTrackId
+        selectedTrackId = null
+        val count = tracks.size
+        tracks.clear()
+        lastUpdateMs = Long.MIN_VALUE
+        if (released != null) {
+            log(String.format(Locale.US, "lock-released id=%d reason=reset", released))
+        }
+        if (count > 0) log("reset cleared=$count")
+        return released
+    }
+
+    /** Currently locked track ID, or null. */
+    @Synchronized
+    fun selectedTrackId(): Long? = selectedTrackId
+
+    private fun applyObservation(track: Track, det: MotionDetection, nowMs: Long) {
+        val oldStatus = track.status
+        val gapMs = nowMs - track.lastObservationMs
+        val wasLost = oldStatus == TrackStatus.LOST
+        val wasReacquired = oldStatus == TrackStatus.COASTING || oldStatus == TrackStatus.LOST
+
+        track.kalman.update(det.centerX, det.centerY)
+        val sizeAlpha = config.sizeSmoothingAlpha.coerceIn(0.05f, 1f)
+        track.widthNorm = track.widthNorm * (1f - sizeAlpha) + det.widthNorm * sizeAlpha
+        track.heightNorm = track.heightNorm * (1f - sizeAlpha) + det.heightNorm * sizeAlpha
+        val confAlpha = config.confidenceSmoothingAlpha.coerceIn(0.05f, 1f)
+        track.confidence = (track.confidence * (1f - confAlpha) + det.confidence * confAlpha)
+            .coerceIn(MIN_CONFIDENCE, 1f)
+        track.observationCount++
+        track.consecutiveMissed = 0
+        track.lastObservationMs = nowMs
+        track.lastObservedCenterX = det.centerX
+        track.lastObservedCenterY = det.centerY
+        track.lastObservedWidthNorm = det.widthNorm
+        track.lastObservedHeightNorm = det.heightNorm
+
+        if (wasReacquired) {
+            track.status = TrackStatus.CONFIRMED
+            track.confidence = (track.confidence + 0.05f).coerceAtMost(1f)
+            // Do not connect the trail across a long loss; only brief coasting keeps it.
+            if (wasLost) track.trail.clear()
+            log(
+                String.format(
+                    Locale.US,
+                    "reacquired id=%d gapMs=%d observations=%d nowMs=%d",
+                    track.id,
+                    gapMs,
+                    track.observationCount,
+                    nowMs
+                )
+            )
+        }
+
+        appendTrail(track)
+    }
+
+    private fun applyMiss(track: Track) {
+        track.missedObservations++
+        track.consecutiveMissed++
+        track.confidence = (track.confidence * 0.93f).coerceAtLeast(MIN_CONFIDENCE)
+        if (track.status == TrackStatus.CONFIRMED) {
+            track.status = TrackStatus.COASTING
+            log(
+                String.format(
+                    Locale.US,
+                    "coasting id=%d missed=%d",
+                    track.id,
+                    track.consecutiveMissed
+                )
+            )
+        }
+    }
+
+    private fun appendTrail(track: Track) {
+        val x = track.kalman.x
+        val y = track.kalman.y
+        val last = track.trail.lastOrNull()
+        if (last != null && hypot(x - last.x, y - last.y) < config.trailMinStepNorm) return
+        while (track.trail.size >= config.maxTrailPoints) track.trail.removeFirst()
+        track.trail.addLast(TrackPoint(x, y))
+    }
+
+    /**
+     * Cost of matching one track to one detection. Lower is better.
+     * Returns [Float.POSITIVE_INFINITY] when the detection is outside the distance gate.
+     */
+    private fun associationCost(track: Track, det: MotionDetection, nowMs: Long): Float {
+        val aspect = frameAspect
+        val predictedX = track.kalman.x
+        val predictedY = track.kalman.y
+        val dx = (det.centerX - predictedX) * aspect
+        val dy = det.centerY - predictedY
+        val distance = hypot(dx, dy)
+
+        val elapsedSec = (nowMs - track.lastObservationMs).coerceAtLeast(0L) / 1000f
+        val trackSize = max(track.widthNorm * aspect, track.heightNorm)
+        val gate = (config.baseGateNorm +
+            config.sizeGateFactor * trackSize +
+            config.gateGrowthPerSecond * elapsedSec)
+            .coerceAtMost(config.maxGateNorm)
+        if (distance > gate) return Float.POSITIVE_INFINITY
+
+        val iou = boxIou(
+            predictedX, predictedY, track.widthNorm, track.heightNorm,
+            det.centerX, det.centerY, det.widthNorm, det.heightNorm
+        )
+        val distanceCost = (distance / gate).coerceIn(0f, 1f)
+        val overlapCost = (1f - iou).coerceIn(0f, 1f)
+
+        val velocityXPhys = track.kalman.vx * aspect
+        val velocityYPhys = track.kalman.vy
+        val speed = hypot(velocityXPhys, velocityYPhys)
+
+        var cost = if (track.observationCount >= 2 && speed >= MIN_DIRECTION_SPEED) {
+            val moveX = (det.centerX - track.lastObservedCenterX) * aspect
+            val moveY = det.centerY - track.lastObservedCenterY
+            val moveDistance = hypot(moveX, moveY)
+            val movementCost = if (moveDistance < MIN_DIRECTION_DISTANCE) {
+                0.25f
+            } else {
+                val cos = ((moveX * velocityXPhys + moveY * velocityYPhys) /
+                    (moveDistance * speed)).coerceIn(-1f, 1f)
+                (1f - cos) * 0.5f
+            }
+            0.50f * distanceCost + 0.30f * overlapCost + 0.20f * movementCost
+        } else {
+            0.60f * distanceCost + 0.40f * overlapCost
+        }
+
+        // A LOST track must be clearly reacquired, not grabbed by unrelated motion.
+        if (track.status == TrackStatus.LOST) cost += config.lostReacquirePenalty
+        return cost
+    }
+
+    private fun boxIou(
+        ax: Float, ay: Float, aw: Float, ah: Float,
+        bx: Float, by: Float, bw: Float, bh: Float
+    ): Float {
+        val aLeft = ax - aw * 0.5f
+        val aRight = ax + aw * 0.5f
+        val aTop = ay - ah * 0.5f
+        val aBottom = ay + ah * 0.5f
+        val bLeft = bx - bw * 0.5f
+        val bRight = bx + bw * 0.5f
+        val bTop = by - bh * 0.5f
+        val bBottom = by + bh * 0.5f
+        val overlapW = min(aRight, bRight) - max(aLeft, bLeft)
+        val overlapH = min(aBottom, bBottom) - max(aTop, bTop)
+        if (overlapW <= 0f || overlapH <= 0f) return 0f
+        val intersection = overlapW * overlapH
+        val union = aw * ah + bw * bh - intersection
+        return if (union <= 1e-9f) 0f else (intersection / union).coerceIn(0f, 1f)
+    }
+
+    private fun createTrack(det: MotionDetection, nowMs: Long): Track {
+        val kalman = KalmanTracker(config.processNoise, config.measurementNoise)
+        kalman.initialize(det.centerX, det.centerY)
+        val trail = ArrayDeque<TrackPoint>(config.maxTrailPoints)
+        trail.addLast(TrackPoint(det.centerX, det.centerY))
+        val track = Track(
+            id = nextTrackId++,
+            status = TrackStatus.TENTATIVE,
+            firstSeenMs = nowMs,
+            lastObservationMs = nowMs,
+            observationCount = 1,
+            missedObservations = 0,
+            consecutiveMissed = 0,
+            framesTracked = 1,
+            confidence = det.confidence.coerceIn(MIN_CONFIDENCE, 1f),
+            widthNorm = det.widthNorm,
+            heightNorm = det.heightNorm,
+            lastObservedCenterX = det.centerX,
+            lastObservedCenterY = det.centerY,
+            lastObservedWidthNorm = det.widthNorm,
+            lastObservedHeightNorm = det.heightNorm,
+            previousCenterX = det.centerX,
+            previousCenterY = det.centerY,
+            kalman = kalman,
+            trail = trail
+        )
+        log(
+            String.format(
+                Locale.US,
+                "created id=%d cx=%.3f cy=%.3f confidence=%.2f nowMs=%d",
+                track.id,
+                det.centerX,
+                det.centerY,
+                track.confidence,
+                nowMs
+            )
+        )
+        return track
+    }
+
+    private fun snapshot(track: Track): TrackedObject {
+        val aspect = frameAspect
+        val velocityXPhys = track.kalman.vx * aspect
+        val velocityYPhys = track.kalman.vy
+        val speed = hypot(velocityXPhys, velocityYPhys)
+        val direction = if (
+            track.status != TrackStatus.TENTATIVE &&
+            track.status != TrackStatus.EXPIRED &&
+            track.observationCount >= 2 &&
+            speed >= MIN_DIRECTION_SPEED
+        ) {
+            val degrees = Math.toDegrees(
+                atan2(velocityYPhys.toDouble(), velocityXPhys.toDouble())
+            )
+            ((degrees + 360.0) % 360.0).toFloat()
+        } else {
+            null
+        }
+        return TrackedObject(
+            id = track.id,
+            status = track.status,
+            centerX = track.kalman.x,
+            centerY = track.kalman.y,
+            previousCenterX = track.previousCenterX,
+            previousCenterY = track.previousCenterY,
+            widthNorm = track.widthNorm,
+            heightNorm = track.heightNorm,
+            velocityX = track.kalman.vx,
+            velocityY = track.kalman.vy,
+            directionDegrees = direction,
+            lastObservationMs = track.lastObservationMs,
+            firstSeenMs = track.firstSeenMs,
+            observationCount = track.observationCount,
+            missedObservations = track.missedObservations,
+            consecutiveMissed = track.consecutiveMissed,
+            confidence = track.confidence,
+            trail = ArrayList(track.trail),
+            lastObservedCenterX = track.lastObservedCenterX,
+            lastObservedCenterY = track.lastObservedCenterY,
+            lastObservedWidthNorm = track.lastObservedWidthNorm,
+            lastObservedHeightNorm = track.lastObservedHeightNorm
+        )
+    }
+
+    /**
+     * Minimum-cost assignment for a square [size] x [size] cost matrix (Hungarian
+     * algorithm, O(size^3)). Writes the assigned column for each row into [assignment].
+     * Reuses preallocated buffers so no arrays are allocated per frame.
+     */
+    private fun solveAssignment(size: Int) {
+        val u = hungarianU
+        val v = hungarianV
+        val p = hungarianP
+        val way = hungarianWay
+        val minv = hungarianMinv
+        val used = hungarianUsed
+        for (i in 0..size) {
+            u[i] = 0.0
+            v[i] = 0.0
+            p[i] = 0
+            way[i] = 0
+        }
+        for (i in 1..size) {
+            p[0] = i
+            var j0 = 0
+            for (j in 0..size) {
+                minv[j] = HUNGARIAN_INF
+                used[j] = false
+            }
+            do {
+                used[j0] = true
+                val i0 = p[j0]
+                var delta = HUNGARIAN_INF
+                var j1 = 0
+                for (j in 1..size) {
+                    if (!used[j]) {
+                        val cur = costMatrix[i0 - 1][j - 1] - u[i0] - v[j]
+                        if (cur < minv[j]) {
+                            minv[j] = cur
+                            way[j] = j0
+                        }
+                        if (minv[j] < delta) {
+                            delta = minv[j]
+                            j1 = j
+                        }
+                    }
+                }
+                for (j in 0..size) {
+                    if (used[j]) {
+                        u[p[j]] += delta
+                        v[j] -= delta
+                    } else {
+                        minv[j] -= delta
+                    }
+                }
+                j0 = j1
+            } while (p[j0] != 0)
+            do {
+                val j1 = way[j0]
+                p[j0] = p[j1]
+                j0 = j1
+            } while (j0 != 0)
+        }
+        for (i in 0 until size) assignment[i] = -1
+        for (j in 1..size) {
+            val row = p[j]
+            if (row > 0) assignment[row - 1] = j - 1
+        }
+    }
+
+    private companion object {
+        const val MAX_TRACKS = 24
+        const val MAX_DETECTIONS = 24
+        const val MAX_ASSIGNMENT = MAX_TRACKS + MAX_DETECTIONS
+        const val DISALLOWED_COST = 1_000_000.0
+        const val HUNGARIAN_INF = 1e30
+        const val DEFAULT_FRAME_ASPECT = 0.75f
+        const val MAX_PREDICT_GAP_MS = 2500L
+        const val MIN_CONFIDENCE = 0.02f
+        /** Frame-height units per second below which a direction is not reported. */
+        const val MIN_DIRECTION_SPEED = 0.08f
+        /** Frame-height units below which a detection shift carries no direction. */
+        const val MIN_DIRECTION_DISTANCE = 0.012f
+        const val MIN_LOCK_RADIUS_NORM = 0.01f
+    }
+}

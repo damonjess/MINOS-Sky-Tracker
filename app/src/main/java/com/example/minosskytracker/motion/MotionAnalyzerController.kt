@@ -5,6 +5,9 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.example.minosskytracker.tracking.ObjectTrackingEngine
+import com.example.minosskytracker.tracking.TargetLockOutcome
+import com.example.minosskytracker.tracking.TrackingFrameResult
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,12 +16,16 @@ import kotlinx.coroutines.flow.update
 
 /**
  * Owns the dedicated background executor and connects CameraX ImageAnalysis frames
- * to the motion detection engine. The UI observes [uiState].
+ * to the Phase 2A motion detection engine and the Phase 2B persistent tracker.
+ * The UI observes [uiState].
  */
 class MotionAnalyzerController {
 
     private val engine = MotionDetectionEngine()
     private val converter = CameraFrameConverter(160)
+    private val trackingEngine = ObjectTrackingEngine(
+        log = { message -> Log.d(TRACK_TAG, message) }
+    )
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "minos-motion").apply { isDaemon = true }
@@ -34,9 +41,13 @@ class MotionAnalyzerController {
     private var lastAnalyzedElapsedMs = 0L
     private var lastProcessedElapsedMs = 0L
     private var lastLogElapsedMs = 0L
+    private var lastTrackLogElapsedMs = 0L
     private var minIntervalMs = 80L
     private var avgProcessMs = 0f
     private var processedFrames = 0L
+
+    @Volatile
+    private var lockLostLatch: Long? = null
 
     @Volatile
     private var closed = false
@@ -64,6 +75,34 @@ class MotionAnalyzerController {
         _uiState.update { it.copy(sensitivity = value) }
     }
 
+    /**
+     * CAPTURE TARGET / RELEASE TARGET action. Called on the UI thread.
+     * Locks the nearest confirmed track to the reticle, releases an active lock, or
+     * returns NoTarget when nothing suitable is near the reticle.
+     *
+     * [reticleRadiusNorm] is the drawn reticle radius in frame-height units, derived
+     * from the camera panel layout so the lock area matches the visible reticle.
+     */
+    fun captureOrReleaseTarget(reticleRadiusNorm: Float? = null): TargetLockOutcome {
+        val state = _uiState.value
+        val existing = state.selectedTrackId
+        if (existing != null) {
+            val released = trackingEngine.releaseTarget() ?: existing
+            lockLostLatch = null
+            _uiState.update { it.copy(selectedTrackId = null, lockLostTrackId = null) }
+            return TargetLockOutcome.Released(released)
+        }
+        val now = SystemClock.elapsedRealtime()
+        val fresh = state.hasFrame &&
+            state.lastFrameElapsedMs > 0L &&
+            now - state.lastFrameElapsedMs <= LOCK_FRAME_FRESH_MS
+        if (!fresh) return TargetLockOutcome.NoTarget
+        val id = trackingEngine.requestTargetLock(reticleRadiusNorm) ?: return TargetLockOutcome.NoTarget
+        lockLostLatch = null
+        _uiState.update { it.copy(selectedTrackId = id, lockLostTrackId = null) }
+        return TargetLockOutcome.Locked(id)
+    }
+
     fun onCameraActive() {
         _uiState.update {
             it.copy(cameraActive = true, cameraError = null)
@@ -72,10 +111,16 @@ class MotionAnalyzerController {
     }
 
     fun onCameraStopped() {
+        trackingEngine.reset()
+        lockLostLatch = null
         _uiState.update {
             it.copy(
                 cameraActive = false,
                 detections = emptyList(),
+                tracks = emptyList(),
+                confirmedTargetCount = 0,
+                selectedTrackId = null,
+                lockLostTrackId = null,
                 fps = 0f,
                 hasFrame = false,
                 lastFrameElapsedMs = 0L
@@ -85,11 +130,17 @@ class MotionAnalyzerController {
     }
 
     fun onCameraError(message: String) {
+        trackingEngine.reset()
+        lockLostLatch = null
         _uiState.update {
             it.copy(
                 cameraActive = false,
                 cameraError = message,
                 detections = emptyList(),
+                tracks = emptyList(),
+                confirmedTargetCount = 0,
+                selectedTrackId = null,
+                lockLostTrackId = null,
                 fps = 0f,
                 hasFrame = false,
                 lowConfidence = true
@@ -102,6 +153,7 @@ class MotionAnalyzerController {
         closed = true
         executor.shutdown()
         engine.resetPrevious()
+        trackingEngine.reset()
     }
 
     private fun processImage(image: ImageProxy) {
@@ -132,10 +184,12 @@ class MotionAnalyzerController {
         image.close()
         if (gray == null) return
 
-        // After a pause or long gap, do not compare across scenes.
+        // After a pause or long gap, do not compare across scenes or coast old tracks.
         if (lastProcessedElapsedMs != 0L && now - lastProcessedElapsedMs > 1200L) {
             engine.resetPrevious()
             fpsTimestamps.clear()
+            val released = trackingEngine.reset()
+            if (released != null) lockLostLatch = released
         }
         lastProcessedElapsedMs = now
 
@@ -144,6 +198,17 @@ class MotionAnalyzerController {
         } catch (error: Exception) {
             Log.w(TAG, "Analysis failed", error)
             return
+        }
+
+        val frameAspect = gray.width.toFloat() / gray.height.toFloat()
+        val tracking = try {
+            trackingEngine.update(result.detections, now, frameAspect)
+        } catch (error: Exception) {
+            Log.w(TAG, "Tracking update failed", error)
+            TrackingFrameResult()
+        }
+        if (tracking.lockLostTrackId != null) {
+            lockLostLatch = tracking.lockLostTrackId
         }
 
         val processMs = (System.nanoTime() - startNs) / 1_000_000f
@@ -184,7 +249,7 @@ class MotionAnalyzerController {
                 METRICS_TAG,
                 String.format(
                     Locale.US,
-                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) pssKb=%d frames=%d",
+                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) activeTracks=%d targets=%d tentative=%d coasting=%d lost=%d selectedId=%d pssKb=%d frames=%d",
                     fps,
                     avgProcessMs,
                     minIntervalMs,
@@ -198,15 +263,32 @@ class MotionAnalyzerController {
                     result.noiseFloor,
                     result.appliedShiftX,
                     result.appliedShiftY,
+                    tracking.tracks.size,
+                    tracking.confirmedTargetCount,
+                    tracking.tentativeCount,
+                    tracking.coastingCount,
+                    tracking.lostCount,
+                    tracking.selectedTrackId ?: -1L,
                     pssKb,
                     processedFrames
                 )
             )
         }
 
+        if (now - lastTrackLogElapsedMs >= 500L &&
+            (tracking.tracks.isNotEmpty() || tracking.selectedTrackId != null)
+        ) {
+            lastTrackLogElapsedMs = now
+            Log.d(TRACK_TAG, formatTrackSnapshot(tracking, now))
+        }
+
         _uiState.update { state ->
             state.copy(
                 detections = result.detections,
+                tracks = tracking.tracks,
+                confirmedTargetCount = tracking.confirmedTargetCount,
+                selectedTrackId = tracking.selectedTrackId,
+                lockLostTrackId = lockLostLatch,
                 fps = fps,
                 avgProcessMs = avgProcessMs,
                 targetIntervalMs = minIntervalMs,
@@ -217,7 +299,7 @@ class MotionAnalyzerController {
                 excessiveMotion = result.excessiveMotion,
                 hasFrame = true,
                 lastFrameElapsedMs = now,
-                frameAspect = gray.width.toFloat() / gray.height.toFloat(),
+                frameAspect = frameAspect,
                 analyzedFrames = processedFrames,
                 appliedShiftX = result.appliedShiftX,
                 appliedShiftY = result.appliedShiftY
@@ -225,8 +307,39 @@ class MotionAnalyzerController {
         }
     }
 
+    private fun formatTrackSnapshot(result: TrackingFrameResult, nowMs: Long): String {
+        val builder = StringBuilder(160)
+        builder.append("t=").append(nowMs)
+        builder.append(" selected=").append(result.selectedTrackId ?: -1L)
+        builder.append(" targets=").append(result.confirmedTargetCount)
+        builder.append(" tracks=[")
+        for (i in result.tracks.indices) {
+            val t = result.tracks[i]
+            if (i > 0) builder.append(' ')
+            builder.append(
+                String.format(
+                    Locale.US,
+                    "id=%d:%s:hits=%d:miss=%d:cx=%.3f:cy=%.3f:vx=%.2f:vy=%.2f:conf=%.2f",
+                    t.id,
+                    t.status.name,
+                    t.observationCount,
+                    t.missedObservations,
+                    t.centerX,
+                    t.centerY,
+                    t.velocityX,
+                    t.velocityY,
+                    t.confidence
+                )
+            )
+        }
+        builder.append(']')
+        return builder.toString()
+    }
+
     private companion object {
         const val TAG = "MINOS_MOTION"
         const val METRICS_TAG = "MINOS_METRICS"
+        const val TRACK_TAG = "MINOS_TRACK"
+        const val LOCK_FRAME_FRESH_MS = 800L
     }
 }

@@ -36,10 +36,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -47,6 +57,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.minosskytracker.motion.MotionAnalyzerController
 import com.example.minosskytracker.motion.MotionSensitivity
+import com.example.minosskytracker.tracking.TargetLockOutcome
+import com.example.minosskytracker.tracking.TrackStatus
+import com.example.minosskytracker.tracking.TrackedObject
+import com.example.minosskytracker.ui.PreviewMapping
+import com.example.minosskytracker.ui.RETICLE_RADIUS_FRACTION
+import com.example.minosskytracker.ui.computeReticleRadiusNorm
+import com.example.minosskytracker.ui.cropPreviewMapping
 import com.example.minosskytracker.ui.theme.MINOSSkyTrackerTheme
 import java.util.Locale
 import kotlin.math.cos
@@ -63,6 +80,7 @@ private val BorderGreen = Color(0xFF244B37)
 private val MinosGreen = Color(0xFF67FF9A)
 private val MutedGreen = Color(0xFF82A990)
 private val WarningAmber = Color(0xFFFFC66D)
+private val HighlightGreen = Color(0xFFC7FFDB)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,6 +105,13 @@ fun MinosHomeScreen() {
 
     val motion by controller.uiState.collectAsStateWithLifecycle()
     val sensitivity by controller.sensitivity.collectAsStateWithLifecycle()
+    val textMeasurer = rememberTextMeasurer()
+
+    var cameraPanelSize by remember { mutableStateOf(IntSize.Zero) }
+    val previewAspect = motion.frameAspect.coerceIn(0.2f, 5f)
+    val reticleRadiusNorm = remember(cameraPanelSize, previewAspect) {
+        computeReticleRadiusNorm(cameraPanelSize.width, cameraPanelSize.height, previewAspect)
+    }
 
     var systemMessage by remember {
         mutableStateOf<String?>(null)
@@ -106,6 +131,13 @@ fun MinosHomeScreen() {
         if (systemMessage != null) {
             delay(3500L)
             systemMessage = null
+        }
+    }
+
+    LaunchedEffect(motion.lockLostTrackId) {
+        val lostId = motion.lockLostTrackId
+        if (lostId != null) {
+            systemMessage = "TARGET LOCK LOST  •  TRACK ${formatTrackId(lostId)}"
         }
     }
 
@@ -136,7 +168,14 @@ fun MinosHomeScreen() {
         else -> WarningAmber
     }
     val showLowConfidence = cameraActive && framesFresh && motion.lowConfidence
-    val currentDetections = if (framesFresh) motion.detections else emptyList()
+    val visibleTracks = if (framesFresh) {
+        motion.tracks.filter { it.isDisplayable }
+    } else {
+        emptyList()
+    }
+    val targetCount = if (framesFresh) motion.confirmedTargetCount else 0
+    val selectedTrackId = motion.selectedTrackId
+    val trackingLocked = selectedTrackId != null
     val displayFps = if (framesFresh) motion.fps else 0f
     val displayMotion = if (framesFresh) motion.motionLevelPercent else 0f
 
@@ -221,6 +260,7 @@ fun MinosHomeScreen() {
             modifier = Modifier
                 .fillMaxWidth()
                 .height(265.dp)
+                .onSizeChanged { cameraPanelSize = it }
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF08120E))
                 .border(1.dp, BorderGreen, RoundedCornerShape(10.dp))
@@ -251,60 +291,21 @@ fun MinosHomeScreen() {
                     )
                 }
 
-                // Detection bounding boxes mapped onto the centre-cropped preview.
-                if (framesFresh) {
-                    val aspect = motion.frameAspect.coerceIn(0.2f, 5f)
-                    val containerAspect = size.width / size.height
-                    val dispW: Float
-                    val dispH: Float
-                    if (containerAspect > aspect) {
-                        dispH = size.height
-                        dispW = size.height * aspect
-                    } else {
-                        dispW = size.width
-                        dispH = size.width / aspect
+                // Persistent track overlays mapped onto the centre-cropped preview.
+                if (framesFresh && visibleTracks.isNotEmpty()) {
+                    val preview = cropPreviewMapping(
+                        containerWidth = size.width,
+                        containerHeight = size.height,
+                        previewAspect = motion.frameAspect.coerceIn(0.2f, 5f)
+                    )
+                    for (track in visibleTracks) {
+                        if (track.id != selectedTrackId) {
+                            drawTrackOverlay(track, false, preview, textMeasurer)
+                        }
                     }
-                    val offX = (size.width - dispW) / 2f
-                    val offY = (size.height - dispH) / 2f
-
-                    for (det in currentDetections) {
-                        val left = offX + (det.centerX - det.widthNorm / 2f) * dispW
-                        val top = offY + (det.centerY - det.heightNorm / 2f) * dispH
-                        val boxW = det.widthNorm * dispW
-                        val boxH = det.heightNorm * dispH
-                        val baseColor = if (det.reliable) MinosGreen else WarningAmber
-                        val alpha = (0.45f + 0.55f * det.confidence).coerceIn(0.45f, 1f)
-                        val boxColor = baseColor.copy(alpha = alpha)
-
-                        drawRect(
-                            color = boxColor,
-                            topLeft = Offset(left, top),
-                            size = Size(boxW, boxH),
-                            style = Stroke(width = 1.5.dp.toPx())
-                        )
-
-                        val cx = offX + det.centerX * dispW
-                        val cy = offY + det.centerY * dispH
-                        drawCircle(
-                            color = boxColor,
-                            radius = 2.dp.toPx(),
-                            center = Offset(cx, cy)
-                        )
-
-                        val direction = det.directionDegrees
-                        if (direction != null) {
-                            val len = (8.dp.toPx() + minOf(boxW, boxH) * 0.3f)
-                                .coerceAtMost(22.dp.toPx())
-                            val rad = Math.toRadians(direction.toDouble())
-                            drawLine(
-                                color = boxColor,
-                                start = Offset(cx, cy),
-                                end = Offset(
-                                    cx + cos(rad).toFloat() * len,
-                                    cy + sin(rad).toFloat() * len
-                                ),
-                                strokeWidth = 1.2.dp.toPx()
-                            )
+                    for (track in visibleTracks) {
+                        if (track.id == selectedTrackId) {
+                            drawTrackOverlay(track, true, preview, textMeasurer)
                         }
                     }
                 }
@@ -314,7 +315,7 @@ fun MinosHomeScreen() {
                     size.height / 2f
                 )
 
-                val radius = size.minDimension * 0.12f
+                val radius = size.minDimension * RETICLE_RADIUS_FRACTION
 
                 drawCircle(
                     color = MinosGreen.copy(alpha = 0.7f),
@@ -435,48 +436,15 @@ fun MinosHomeScreen() {
                     end = Offset(centre.x, centre.y + radius)
                 )
 
-                // Camera-relative detections only. No invented targets.
-                val maxRadius = radius * 0.92f
-                for (det in currentDetections) {
-                    var dx = (det.centerX - 0.5f) * 2f * maxRadius
-                    var dy = (det.centerY - 0.5f) * 2f * maxRadius
-                    val dist = hypot(dx, dy)
-                    if (dist > maxRadius && dist > 0f) {
-                        val scale = maxRadius / dist
-                        dx *= scale
-                        dy *= scale
+                // Persistent tracked objects only, same IDs as the camera boxes.
+                for (track in visibleTracks) {
+                    if (track.id != selectedTrackId) {
+                        drawRadarTrack(track, false, centre, radius, textMeasurer)
                     }
-                    val pos = Offset(centre.x + dx, centre.y + dy)
-                    val baseColor = if (det.reliable) MinosGreen else WarningAmber
-                    val alpha = (0.45f + 0.55f * det.confidence).coerceIn(0.45f, 1f)
-                    val blipRadius = (2.5.dp.toPx() + (det.widthNorm + det.heightNorm) * radius * 0.6f)
-                        .coerceIn(3.dp.toPx(), 7.dp.toPx())
-
-                    drawCircle(
-                        color = baseColor.copy(alpha = alpha * 0.25f),
-                        radius = blipRadius,
-                        center = pos
-                    )
-                    drawCircle(
-                        color = baseColor.copy(alpha = alpha),
-                        radius = blipRadius,
-                        center = pos,
-                        style = Stroke(width = 1.2.dp.toPx())
-                    )
-
-                    val direction = det.directionDegrees
-                    if (direction != null) {
-                        val len = 8.dp.toPx()
-                        val rad = Math.toRadians(direction.toDouble())
-                        drawLine(
-                            color = baseColor.copy(alpha = alpha),
-                            start = pos,
-                            end = Offset(
-                                pos.x + cos(rad).toFloat() * len,
-                                pos.y + sin(rad).toFloat() * len
-                            ),
-                            strokeWidth = 1.dp.toPx()
-                        )
+                }
+                for (track in visibleTracks) {
+                    if (track.id == selectedTrackId) {
+                        drawRadarTrack(track, true, centre, radius, textMeasurer)
                     }
                 }
 
@@ -504,7 +472,7 @@ fun MinosHomeScreen() {
             }
 
             Text(
-                text = String.format(Locale.US, "%02d TARGETS", currentDetections.size),
+                text = String.format(Locale.US, "%02d TARGETS", targetCount),
                 color = MinosGreen,
                 fontSize = 9.sp,
                 modifier = Modifier.align(Alignment.BottomEnd)
@@ -521,13 +489,14 @@ fun MinosHomeScreen() {
             StatTile(
                 modifier = Modifier.weight(1f),
                 label = "TARGETS",
-                value = String.format(Locale.US, "%02d", currentDetections.size)
+                value = String.format(Locale.US, "%02d", targetCount)
             )
 
             StatTile(
                 modifier = Modifier.weight(1f),
                 label = "TRACKING",
-                value = "OFF"
+                value = if (trackingLocked) "LOCKED" else "OFF",
+                subValue = selectedTrackId?.let { "ID ${formatTrackId(it)}" }
             )
 
             StatTile(
@@ -563,11 +532,19 @@ fun MinosHomeScreen() {
         ) {
             ControlButton(
                 modifier = Modifier.weight(1f),
-                label = "CAPTURE TARGET",
+                label = if (trackingLocked) "RELEASE TARGET" else "CAPTURE TARGET",
                 primary = true
             ) {
-                systemMessage =
-                    "TARGET LOCK NOT AVAILABLE  •  PERSISTENT TRACKING IS PHASE 2B"
+                when (val outcome = controller.captureOrReleaseTarget(reticleRadiusNorm)) {
+                    is TargetLockOutcome.Locked ->
+                        systemMessage = "TARGET LOCKED  •  TRACK ${formatTrackId(outcome.trackId)}"
+
+                    is TargetLockOutcome.Released ->
+                        systemMessage = "TARGET LOCK RELEASED  •  TRACK ${formatTrackId(outcome.trackId)}"
+
+                    TargetLockOutcome.NoTarget ->
+                        systemMessage = "NO CONFIRMED TARGET NEAR RETICLE"
+                }
             }
 
             ControlButton(
@@ -623,6 +600,283 @@ fun MinosHomeScreen() {
     }
 }
 
+private fun formatTrackId(id: Long): String = String.format(Locale.US, "%02d", id)
+
+/**
+ * Draw one persistent track on the camera panel.
+ * CONFIRMED: solid green box, centre dot and observed trail.
+ * COASTING: amber dashed box and centre cross, to show a predicted position.
+ * Selected: brighter green, thicker box, corner brackets and a LOCK ID label.
+ */
+private fun DrawScope.drawTrackOverlay(
+    track: TrackedObject,
+    selected: Boolean,
+    preview: PreviewMapping,
+    textMeasurer: TextMeasurer
+) {
+    val confirmed = track.status == TrackStatus.CONFIRMED
+    val baseColor = when {
+        confirmed && selected -> HighlightGreen
+        confirmed -> MinosGreen
+        else -> WarningAmber
+    }
+    val left = preview.offsetX + (track.centerX - track.widthNorm / 2f) * preview.width
+    val top = preview.offsetY + (track.centerY - track.heightNorm / 2f) * preview.height
+    val boxW = track.widthNorm * preview.width
+    val boxH = track.heightNorm * preview.height
+    val cx = preview.offsetX + track.centerX * preview.width
+    val cy = preview.offsetY + track.centerY * preview.height
+
+    if (left + boxW < 0f || top + boxH < 0f || left > size.width || top > size.height) return
+
+    // Observed movement trail. Prediction frames never add trail points.
+    if (confirmed && track.trail.size >= 2) {
+        val trailColor = baseColor.copy(alpha = if (selected) 0.85f else 0.45f)
+        val trailWidth = (if (selected) 1.5.dp else 1.0.dp).toPx()
+        var prevX = preview.offsetX + track.trail[0].x * preview.width
+        var prevY = preview.offsetY + track.trail[0].y * preview.height
+        for (i in 1 until track.trail.size) {
+            val point = track.trail[i]
+            val px = preview.offsetX + point.x * preview.width
+            val py = preview.offsetY + point.y * preview.height
+            drawLine(
+                color = trailColor,
+                start = Offset(prevX, prevY),
+                end = Offset(px, py),
+                strokeWidth = trailWidth,
+                cap = StrokeCap.Round
+            )
+            prevX = px
+            prevY = py
+        }
+    }
+
+    val strokeWidth = when {
+        selected -> 2.6.dp.toPx()
+        confirmed -> 1.6.dp.toPx()
+        else -> 1.5.dp.toPx()
+    }
+    val boxAlpha = when {
+        !confirmed -> if (selected) 1f else 0.85f
+        selected -> 1f
+        else -> (0.55f + 0.45f * track.confidence).coerceIn(0.55f, 1f)
+    }
+    if (confirmed) {
+        drawRect(
+            color = baseColor.copy(alpha = boxAlpha),
+            topLeft = Offset(left, top),
+            size = Size(boxW, boxH),
+            style = Stroke(width = strokeWidth)
+        )
+    } else {
+        drawRect(
+            color = baseColor.copy(alpha = boxAlpha),
+            topLeft = Offset(left, top),
+            size = Size(boxW, boxH),
+            style = Stroke(
+                width = strokeWidth,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()), 0f)
+            )
+        )
+    }
+
+    if (selected) {
+        val bracket = minOf(9.dp.toPx(), boxW * 0.25f, boxH * 0.25f).coerceAtLeast(3.dp.toPx())
+        val bracketWidth = 2.dp.toPx()
+        val right = left + boxW
+        val bottom = top + boxH
+        drawLine(baseColor, Offset(left, top), Offset(left + bracket, top), bracketWidth)
+        drawLine(baseColor, Offset(left, top), Offset(left, top + bracket), bracketWidth)
+        drawLine(baseColor, Offset(right, top), Offset(right - bracket, top), bracketWidth)
+        drawLine(baseColor, Offset(right, top), Offset(right, top + bracket), bracketWidth)
+        drawLine(baseColor, Offset(left, bottom), Offset(left + bracket, bottom), bracketWidth)
+        drawLine(baseColor, Offset(left, bottom), Offset(left, bottom - bracket), bracketWidth)
+        drawLine(baseColor, Offset(right, bottom), Offset(right - bracket, bottom), bracketWidth)
+        drawLine(baseColor, Offset(right, bottom), Offset(right, bottom - bracket), bracketWidth)
+    }
+
+    if (confirmed) {
+        drawCircle(
+            color = baseColor.copy(alpha = boxAlpha),
+            radius = if (selected) 2.6.dp.toPx() else 2.dp.toPx(),
+            center = Offset(cx, cy)
+        )
+    } else {
+        val half = 3.2.dp.toPx()
+        val crossWidth = 1.4.dp.toPx()
+        drawLine(baseColor, Offset(cx - half, cy), Offset(cx + half, cy), crossWidth)
+        drawLine(baseColor, Offset(cx, cy - half), Offset(cx, cy + half), crossWidth)
+    }
+
+    val direction = track.directionDegrees
+    if (direction != null) {
+        val length = (8.dp.toPx() + minOf(boxW, boxH) * 0.25f).coerceAtMost(20.dp.toPx())
+        val radians = Math.toRadians(direction.toDouble())
+        drawLine(
+            color = baseColor.copy(alpha = if (selected) 0.95f else 0.75f),
+            start = Offset(cx, cy),
+            end = Offset(
+                cx + cos(radians).toFloat() * length,
+                cy + sin(radians).toFloat() * length
+            ),
+            strokeWidth = 1.2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+
+    val label = buildString {
+        if (selected) append("LOCK ")
+        append('T').append(formatTrackId(track.id))
+        if (!confirmed) append(" PRED")
+    }
+    drawTrackLabel(label, baseColor, left, top, textMeasurer)
+}
+
+private fun DrawScope.drawTrackLabel(
+    label: String,
+    color: Color,
+    boxLeft: Float,
+    boxTop: Float,
+    textMeasurer: TextMeasurer
+) {
+    val layout = textMeasurer.measure(
+        text = AnnotatedString(label),
+        style = TextStyle(
+            color = color,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.4.sp
+        )
+    )
+    val padH = 3.dp.toPx()
+    val padV = 1.5.dp.toPx()
+    val labelW = layout.size.width + padH * 2f
+    val labelH = layout.size.height + padV * 2f
+    val margin = 2.dp.toPx()
+    val maxX = (size.width - labelW - margin).coerceAtLeast(margin)
+    val maxY = (size.height - labelH - margin).coerceAtLeast(margin)
+    val x = boxLeft.coerceIn(margin, maxX)
+    var y = boxTop - labelH - margin
+    if (y < margin) y = boxTop + margin
+    y = y.coerceIn(margin, maxY)
+    drawRect(
+        color = Background.copy(alpha = 0.82f),
+        topLeft = Offset(x, y),
+        size = Size(labelW, labelH)
+    )
+    drawRect(
+        color = color.copy(alpha = 0.6f),
+        topLeft = Offset(x, y),
+        size = Size(labelW, labelH),
+        style = Stroke(width = 0.8.dp.toPx())
+    )
+    drawText(layout, topLeft = Offset(x + padH, y + padV))
+}
+
+/** Draw one tracked object on the camera-relative radar panel with its camera track ID. */
+private fun DrawScope.drawRadarTrack(
+    track: TrackedObject,
+    selected: Boolean,
+    centre: Offset,
+    radius: Float,
+    textMeasurer: TextMeasurer
+) {
+    val confirmed = track.status == TrackStatus.CONFIRMED
+    val baseColor = when {
+        confirmed && selected -> HighlightGreen
+        confirmed -> MinosGreen
+        else -> WarningAmber
+    }
+    val maxRadius = radius * 0.92f
+    var dx = (track.centerX - 0.5f) * 2f * maxRadius
+    var dy = (track.centerY - 0.5f) * 2f * maxRadius
+    val dist = hypot(dx, dy)
+    if (dist > maxRadius && dist > 0f) {
+        val scale = maxRadius / dist
+        dx *= scale
+        dy *= scale
+    }
+    val pos = Offset(centre.x + dx, centre.y + dy)
+    val alpha = (0.45f + 0.55f * track.confidence).coerceIn(0.45f, 1f)
+    val blipRadius = (2.5.dp.toPx() + (track.widthNorm + track.heightNorm) * radius * 0.6f)
+        .coerceIn(3.dp.toPx(), 7.dp.toPx())
+    val color = baseColor.copy(alpha = if (selected) 1f else alpha)
+
+    if (confirmed) {
+        drawCircle(
+            color = color.copy(alpha = color.alpha * 0.25f),
+            radius = blipRadius,
+            center = pos
+        )
+        drawCircle(
+            color = color,
+            radius = blipRadius,
+            center = pos,
+            style = Stroke(width = 1.2.dp.toPx())
+        )
+    } else {
+        // Coasting prediction: hollow dashed amber ring, no filled blip.
+        drawCircle(
+            color = color,
+            radius = blipRadius,
+            center = pos,
+            style = Stroke(
+                width = 1.4.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.5.dp.toPx()), 0f)
+            )
+        )
+    }
+
+    if (selected) {
+        drawCircle(
+            color = color,
+            radius = blipRadius + 4.dp.toPx(),
+            center = pos,
+            style = Stroke(width = 1.4.dp.toPx())
+        )
+    }
+
+    val direction = track.directionDegrees
+    if (direction != null) {
+        val length = (6.dp.toPx() + track.speedPerSecond * 8.dp.toPx())
+            .coerceIn(7.dp.toPx(), 17.dp.toPx())
+        val radians = Math.toRadians(direction.toDouble())
+        drawLine(
+            color = color,
+            start = pos,
+            end = Offset(
+                pos.x + cos(radians).toFloat() * length,
+                pos.y + sin(radians).toFloat() * length
+            ),
+            strokeWidth = 1.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+
+    val label = buildString {
+        if (selected) append("LOCK ")
+        append('T').append(formatTrackId(track.id))
+    }
+    val layout = textMeasurer.measure(
+        text = AnnotatedString(label),
+        style = TextStyle(color = color, fontSize = 7.sp, fontWeight = FontWeight.Bold)
+    )
+    val pad = 1.dp.toPx()
+    val labelW = layout.size.width + pad * 2f
+    val labelH = layout.size.height + pad * 2f
+    val margin = 2.dp.toPx()
+    val maxX = (size.width - labelW - margin).coerceAtLeast(margin)
+    val maxY = (size.height - labelH - margin).coerceAtLeast(margin)
+    val labelX = (pos.x + blipRadius + 3.dp.toPx()).coerceIn(margin, maxX)
+    val labelY = (pos.y - labelH - 2.dp.toPx()).coerceIn(margin, maxY)
+    drawRect(
+        color = Panel.copy(alpha = 0.80f),
+        topLeft = Offset(labelX, labelY),
+        size = Size(labelW, labelH)
+    )
+    drawText(layout, topLeft = Offset(labelX + pad, labelY + pad))
+}
+
 @Composable
 fun SectionTitle(title: String, right: String) {
     Row(
@@ -650,7 +904,8 @@ fun SectionTitle(title: String, right: String) {
 fun StatTile(
     modifier: Modifier = Modifier,
     label: String,
-    value: String
+    value: String,
+    subValue: String? = null
 ) {
     Column(
         modifier = modifier
@@ -673,6 +928,16 @@ fun StatTile(
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold
         )
+
+        if (subValue != null) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subValue,
+                color = MutedGreen,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 
