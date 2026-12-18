@@ -11,6 +11,9 @@ import com.example.minosskytracker.ai.AiStatus
 import com.example.minosskytracker.ai.LetterboxTransform
 import com.example.minosskytracker.ai.YoloInputPreparer
 import com.example.minosskytracker.ai.YoloV8Detector
+import com.example.minosskytracker.sky.ObservationMode
+import com.example.minosskytracker.sky.SkyObservationPolicy
+import com.example.minosskytracker.sky.SkyObservationTelemetry
 import com.example.minosskytracker.tracking.ObjectTrackingEngine
 import com.example.minosskytracker.tracking.TargetLockOutcome
 import com.example.minosskytracker.tracking.TrackDetection
@@ -120,6 +123,9 @@ class MotionAnalyzerController(context: Context) {
     private var lastSignificantCameraMotionMs = 0L
 
     @Volatile
+    private var observationMode = ObservationMode.GENERAL
+
+    @Volatile
     private var closed = false
 
     private val analyzer = object : ImageAnalysis.Analyzer {
@@ -170,6 +176,15 @@ class MotionAnalyzerController(context: Context) {
     fun setSensitivity(value: MotionSensitivity) {
         _sensitivity.value = value
         _uiState.update { it.copy(sensitivity = value) }
+    }
+
+    /** Switch between general observation and Sky Observation without reloading YOLO. */
+    fun setObservationMode(mode: ObservationMode) {
+        if (observationMode == mode) return
+        observationMode = mode
+        trackingEngine.setObservationMode(mode)
+        _uiState.update { it.copy(observationMode = mode) }
+        Log.i(TAG, "observationMode=${mode.name}")
     }
 
     /**
@@ -349,9 +364,10 @@ class MotionAnalyzerController(context: Context) {
             lastAiSubmitMs = now
             val transform = aiTransform
             val prepMs = aiPrepMsLocal
+            val modeForInference = observationMode
             try {
                 aiExecutor.execute {
-                    runAiInference(transform, prepMs, now, frameAspect)
+                    runAiInference(transform, prepMs, now, frameAspect, modeForInference)
                 }
             } catch (error: Exception) {
                 aiBusy.set(false)
@@ -454,7 +470,11 @@ class MotionAnalyzerController(context: Context) {
         // separately as UNCLASSIFIED MOTION. They never enter the tracker. This stays
         // available while AI is loading or unavailable; diagnostics are hidden by default
         // and shown only when the user turns on MOTION DIAGNOSTICS.
-        val unclassified = UnclassifiedMotionFilter.filter(result.detections, tracking.tracks)
+        val unclassified = UnclassifiedMotionFilter.filter(
+            result.detections,
+            tracking.tracks,
+            observationMode
+        )
 
         val processMs = (System.nanoTime() - startNs) / 1_000_000f
 
@@ -490,11 +510,19 @@ class MotionAnalyzerController(context: Context) {
             } catch (_: Exception) {
                 -1L
             }
+            val skyTelemetry = SkyObservationTelemetry.summarize(
+                mode = observationMode,
+                tracks = tracking.tracks,
+                unclassifiedMotion = unclassified,
+                selectedTrackId = tracking.selectedTrackId,
+                nowMs = now,
+                framesFresh = true
+            )
             Log.d(
                 METRICS_TAG,
                 String.format(
                     Locale.US,
-                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) globalRel=%s globalConf=%.2f globalExcessive=%s contentShift=(%.3f,%.3f) activeTracks=%d targets=%d tentative=%d coasting=%d lost=%d selectedId=%d pssKb=%d frames=%d aiStatus=%s aiInferMs=%.1f aiDecodeMs=%.1f aiPrepMs=%.1f aiFps=%.1f aiIntervalMs=%d aiDetections=%d unclassifiedMotion=%d aiFrames=%d aiErrors=%d aiLoadMs=%d",
+                    "fps=%.1f avgMs=%.1f intervalMs=%d detections=%d motionPct=%.2f stab=%.2f rel=%s excessive=%s lowConf=%s threshold=%d noise=%d shift=(%.3f,%.3f) globalRel=%s globalConf=%.2f globalExcessive=%s contentShift=(%.3f,%.3f) activeTracks=%d targets=%d tentative=%d coasting=%d lost=%d selectedId=%d pssKb=%d frames=%d aiStatus=%s aiInferMs=%.1f aiDecodeMs=%.1f aiPrepMs=%.1f aiFps=%.1f aiIntervalMs=%d aiDetections=%d unclassifiedMotion=%d aiFrames=%d aiErrors=%d aiLoadMs=%d mode=%s skyConfirmed=%d skyAirplane=%d skyBird=%d skyUnknown=%d skyPredicted=%d",
                     fps,
                     avgProcessMs,
                     minIntervalMs,
@@ -531,7 +559,13 @@ class MotionAnalyzerController(context: Context) {
                     unclassified.size,
                     aiFrames,
                     aiErrors,
-                    aiLoadMs
+                    aiLoadMs,
+                    observationMode.name,
+                    skyTelemetry.confirmedTargets,
+                    skyTelemetry.airplaneCount,
+                    skyTelemetry.birdCount,
+                    skyTelemetry.unknownMovingCount,
+                    skyTelemetry.predictedTargets
                 )
             )
         }
@@ -542,8 +576,9 @@ class MotionAnalyzerController(context: Context) {
                 AI_TAG,
                 String.format(
                     Locale.US,
-                    "status=%s inferMs=%.1f decodeMs=%.1f prepMs=%.1f aiFps=%.1f intervalMs=%d detections=%d unclassified=%d tracks=%d targets=%d aiFrames=%d aiErrors=%d loadMs=%d",
+                    "status=%s mode=%s inferMs=%.1f decodeMs=%.1f prepMs=%.1f aiFps=%.1f intervalMs=%d detections=%d unclassified=%d tracks=%d targets=%d aiFrames=%d aiErrors=%d loadMs=%d",
                     currentAiStatus.name,
+                    observationMode.name,
                     aiInferenceMs,
                     aiDecodeMs,
                     aiPrepMs,
@@ -603,10 +638,12 @@ class MotionAnalyzerController(context: Context) {
         transform: LetterboxTransform,
         prepMs: Float,
         frameElapsedMs: Long,
-        frameAspect: Float
+        frameAspect: Float,
+        mode: ObservationMode
     ) {
         try {
-            val result = aiDetector.detect(aiInputPreparer.tensor, transform)
+            val profile = SkyObservationPolicy.profileFor(mode)
+            val result = aiDetector.detect(aiInputPreparer.tensor, transform, profile)
             val detections = ArrayList<TrackDetection>(result.detections.size)
             for (d in result.detections) {
                 detections.add(
@@ -659,7 +696,7 @@ class MotionAnalyzerController(context: Context) {
             builder.append(
                 String.format(
                     Locale.US,
-                    "id=%d:%s:%s:hits=%d:miss=%d:cx=%.3f:cy=%.3f:vx=%.2f:vy=%.2f:conf=%.2f:classStable=%s:agree=%.2f:raw=%s:rawConf=%.2f:stale=%s",
+                    "id=%d:%s:%s:hits=%d:miss=%d:cx=%.3f:cy=%.3f:vx=%.2f:vy=%.2f:conf=%.2f:classStable=%s:agree=%.2f:raw=%s:rawConf=%.2f:stale=%s:ageMs=%d:dir=%s",
                     t.id,
                     t.status.name,
                     t.label ?: "-",
@@ -674,7 +711,9 @@ class MotionAnalyzerController(context: Context) {
                     t.classAgreement,
                     t.rawLabel ?: "-",
                     t.rawConfidence,
-                    t.cameraStale
+                    t.cameraStale,
+                    t.ageMs,
+                    t.directionDegrees?.let { String.format(Locale.US, "%.0f", it) } ?: "-"
                 )
             )
         }

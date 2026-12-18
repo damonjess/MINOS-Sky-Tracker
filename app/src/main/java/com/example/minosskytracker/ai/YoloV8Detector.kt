@@ -5,6 +5,8 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.util.Log
+import com.example.minosskytracker.sky.DetectionProfile
+import com.example.minosskytracker.sky.SkyObservationPolicy
 import java.nio.FloatBuffer
 import java.util.Locale
 
@@ -28,6 +30,11 @@ class YoloV8Detector(
     private val decoder = YoloV8Decoder(
         inputSize = inputSize,
         confidenceThreshold = confidenceThreshold,
+        iouThreshold = iouThreshold
+    )
+    private val generalProfile = DetectionProfile(
+        confidenceThreshold = confidenceThreshold,
+        priorityConfidenceThreshold = confidenceThreshold,
         iouThreshold = iouThreshold
     )
     private val outputBuffer = FloatArray((4 + CocoLabels.names.size) * YoloV8Decoder.anchorsFor(inputSize))
@@ -54,13 +61,14 @@ class YoloV8Detector(
                 TAG,
                 String.format(
                     Locale.US,
-                    "model loaded asset=%s bytes=%d input=%s output=%s inputSize=%d conf=%.2f iou=%.2f threads=%d",
+                    "model loaded asset=%s bytes=%d input=%s output=%s inputSize=%d conf=%.2f skyPriorityConf=%.2f iou=%.2f threads=%d",
                     modelAsset,
                     modelBytes.size,
                     inputName,
                     outputName,
                     inputSize,
                     confidenceThreshold,
+                    SkyObservationPolicy.SKY_PRIORITY_CONFIDENCE_THRESHOLD,
                     iouThreshold,
                     numThreads
                 )
@@ -71,8 +79,22 @@ class YoloV8Detector(
         return (System.nanoTime() - startNs) / 1_000_000L
     }
 
-    /** Run one inference on the prepared input tensor and decode the detections. */
-    fun detect(input: FloatArray, transform: LetterboxTransform): AiInferenceResult {
+    /** Run one inference on the prepared input tensor and decode with the general profile. */
+    fun detect(input: FloatArray, transform: LetterboxTransform): AiInferenceResult =
+        detectWithProfile(input, transform, generalProfile)
+
+    /** Run one inference and decode with a mode-specific profile without reloading the model. */
+    fun detect(
+        input: FloatArray,
+        transform: LetterboxTransform,
+        profile: DetectionProfile
+    ): AiInferenceResult = detectWithProfile(input, transform, profile)
+
+    private fun detectWithProfile(
+        input: FloatArray,
+        transform: LetterboxTransform,
+        profile: DetectionProfile
+    ): AiInferenceResult {
         val s = session ?: throw IllegalStateException("Model is not loaded")
         val env = environment ?: throw IllegalStateException("Environment is not ready")
         val shape = longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
@@ -90,7 +112,7 @@ class YoloV8Detector(
                 buffer.get(outputBuffer)
                 val inferenceMs = (System.nanoTime() - startNs) / 1_000_000f
                 val decodeStartNs = System.nanoTime()
-                val detections = decoder.decode(outputBuffer, transform)
+                val detections = decoder.decode(outputBuffer, transform, profile)
                 val decodeMs = (System.nanoTime() - decodeStartNs) / 1_000_000f
                 return AiInferenceResult(detections, inferenceMs, decodeMs)
             } finally {

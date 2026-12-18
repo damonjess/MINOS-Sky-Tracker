@@ -1,6 +1,7 @@
 package com.example.minosskytracker.motion
 
 import com.example.minosskytracker.ai.AiStatus
+import com.example.minosskytracker.sky.ObservationMode
 import com.example.minosskytracker.tracking.TrackObservation
 import com.example.minosskytracker.tracking.TrackedObject
 
@@ -111,5 +112,7 @@ data class MotionUiState(
     val aiIntervalMs: Long = 250L,
     val aiDetectionCount: Int = 0,
     /** Phase 2A motion regions that do not overlap any recognised AI object. */
-    val unclassifiedMotion: List<MotionDetection> = emptyList()
+    val unclassifiedMotion: List<MotionDetection> = emptyList(),
+    /** Phase 2D selectable observation profile. */
+    val observationMode: ObservationMode = ObservationMode.GENERAL
 )

@@ -1,5 +1,8 @@
 package com.example.minosskytracker.tracking
 
+import com.example.minosskytracker.sky.ObservationMode
+import com.example.minosskytracker.sky.SkyDuplicatePolicy
+import com.example.minosskytracker.sky.SkyObservationPolicy
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -84,6 +87,8 @@ class ObjectTrackingEngine(
     private var selectedTrackId: Long? = null
     private var frameAspect = 0.75f
     private var lastUpdateMs = Long.MIN_VALUE
+    @Volatile
+    private var observationMode: ObservationMode = ObservationMode.GENERAL
 
     // Reusable assignment buffers (max tracks 24 + max detections 24 = 48).
     private val costMatrix = Array(MAX_ASSIGNMENT) { DoubleArray(MAX_ASSIGNMENT) }
@@ -96,6 +101,15 @@ class ObjectTrackingEngine(
     private val assignment = IntArray(MAX_ASSIGNMENT)
     private val trackMatch = IntArray(MAX_TRACKS)
     private val detectionMatched = BooleanArray(MAX_DETECTIONS)
+
+    /** Select the tracking profile. Tracks and IDs are kept across a mode switch. */
+    @Synchronized
+    fun setObservationMode(mode: ObservationMode) {
+        observationMode = mode
+    }
+
+    @Synchronized
+    fun observationMode(): ObservationMode = observationMode
 
     /**
      * Process one analysed frame.
@@ -313,12 +327,68 @@ class ObjectTrackingEngine(
         var createdThisFrame = 0
         val maxTracks = min(config.maxTracks, MAX_TRACKS)
         val maxTentative = min(config.maxTentativeTracks, maxTracks)
+        val claimedDetections = BooleanArray(detectionCount) { detectionMatched[it] }
         for (j in 0 until detectionCount) {
             if (detectionMatched[j]) continue
             if (createdThisFrame >= config.maxNewTracksPerFrame) break
             if (tentativeCount >= maxTentative) continue
             val det = detections[j]
             if (det.confidence < config.minDetectionConfidence) continue
+            if (observationMode == ObservationMode.SKY) {
+                var duplicate = false
+                // Two boxes from one physical object in the same frame must not create
+                // two track IDs, even when the second box is unmatched by the solver.
+                for (k in 0 until detectionCount) {
+                    if (k == j || !claimedDetections[k]) continue
+                    val other = detections[k]
+                    if (isSkyDuplicate(
+                            det,
+                            other.classId,
+                            other.centerX,
+                            other.centerY,
+                            other.widthNorm,
+                            other.heightNorm
+                        )
+                    ) {
+                        duplicate = true
+                        break
+                    }
+                }
+                if (!duplicate) {
+                    for (track in tracks) {
+                        if (track.status == TrackStatus.EXPIRED ||
+                            track.status == TrackStatus.LOST ||
+                            track.cameraStale
+                        ) continue
+                        val trackClass = track.rawClassId ?: track.classId
+                        if (isSkyDuplicate(
+                                det,
+                                trackClass,
+                                track.kalman.x,
+                                track.kalman.y,
+                                track.widthNorm,
+                                track.heightNorm
+                            )
+                        ) {
+                            duplicate = true
+                            break
+                        }
+                    }
+                }
+                if (duplicate) {
+                    log(
+                        String.format(
+                            Locale.US,
+                            "suppressed-duplicate class=%s cx=%.3f cy=%.3f nowMs=%d",
+                            det.label ?: UNKNOWN_CLASS_LABEL,
+                            det.centerX,
+                            det.centerY,
+                            nowMs
+                        )
+                    )
+                    continue
+                }
+            }
             if (tracks.size >= maxTracks) {
                 // Make room by dropping the oldest LOST track (never a visible or locked one).
                 var oldestLostIndex = -1
@@ -343,6 +413,7 @@ class ObjectTrackingEngine(
                 )
             }
             tracks.add(createTrack(det, nowMs))
+            claimedDetections[j] = true
             tentativeCount++
             createdThisFrame++
         }
@@ -390,7 +461,7 @@ class ObjectTrackingEngine(
                     TrackStatus.LOST -> lost++
                     TrackStatus.EXPIRED -> Unit
                 }
-                list.add(snapshot(track))
+                list.add(snapshot(track, nowMs = nowMs))
             }
             list
         }
@@ -421,6 +492,8 @@ class ObjectTrackingEngine(
         } else {
             (nowMs - lastUpdateMs).coerceIn(0L, MAX_PREDICT_GAP_MS) / 1000f
         }
+        // Project the age from the current clock, not from the last update time.
+        val ageNowMs = nowMs
         var confirmedTargets = 0
         var tentative = 0
         var coasting = 0
@@ -439,7 +512,16 @@ class ObjectTrackingEngine(
             }
             val projectedX = track.kalman.x + track.kalman.vx * dtSeconds
             val projectedY = track.kalman.y + track.kalman.vy * dtSeconds
-            list.add(snapshot(track, projectedX, projectedY, track.kalman.x, track.kalman.y))
+            list.add(
+                snapshot(
+                    track,
+                    centerX = projectedX,
+                    centerY = projectedY,
+                    previousX = track.kalman.x,
+                    previousY = track.kalman.y,
+                    nowMs = ageNowMs
+                )
+            )
         }
         return TrackingFrameResult(
             tracks = list,
@@ -691,7 +773,7 @@ class ObjectTrackingEngine(
         when {
             currentStable == null -> {
                 if (trailingRun >= establishHits &&
-                    trailingAvgConfidence >= config.minStableClassConfidence
+                    trailingAvgConfidence >= minStableConfidenceFor(trailingClass)
                 ) {
                     track.classId = trailingClass
                     track.label = track.classHistory.last().label
@@ -704,13 +786,13 @@ class ObjectTrackingEngine(
             }
 
             trailingClass == currentStable -> {
-                if (trailingAvgConfidence >= config.minStableClassConfidence) {
+                if (trailingAvgConfidence >= minStableConfidenceFor(currentStable)) {
                     track.stableClassConfidence = trailingAvgConfidence
                 }
             }
 
             trailingRun >= switchHits &&
-                trailingAvgConfidence >= config.minStableClassConfidence &&
+                trailingAvgConfidence >= minStableConfidenceFor(trailingClass) &&
                 trailingAvgConfidence >= track.stableClassConfidence + config.classSwitchConfidenceMargin -> {
                 track.classId = trailingClass
                 track.label = track.classHistory.last().label
@@ -878,7 +960,7 @@ class ObjectTrackingEngine(
         val velocityYPhys = track.kalman.vy
         val speed = hypot(velocityXPhys, velocityYPhys)
 
-        var cost = if (track.observationCount >= 2 && speed >= MIN_DIRECTION_SPEED) {
+        var cost = if (track.observationCount >= 2 && speed >= minDirectionSpeed()) {
             val moveX = (det.centerX - track.lastObservedCenterX) * aspect
             val moveY = det.centerY - track.lastObservedCenterY
             val moveDistance = hypot(moveX, moveY)
@@ -984,7 +1066,8 @@ class ObjectTrackingEngine(
         centerX: Float = track.kalman.x,
         centerY: Float = track.kalman.y,
         previousX: Float = track.previousCenterX,
-        previousY: Float = track.previousCenterY
+        previousY: Float = track.previousCenterY,
+        nowMs: Long = lastUpdateMs
     ): TrackedObject {
         val aspect = frameAspect
         val velocityXPhys = track.kalman.vx * aspect
@@ -994,7 +1077,7 @@ class ObjectTrackingEngine(
             track.status != TrackStatus.TENTATIVE &&
             track.status != TrackStatus.EXPIRED &&
             track.observationCount >= 2 &&
-            speed >= MIN_DIRECTION_SPEED
+            speed >= minDirectionSpeed()
         ) {
             val degrees = Math.toDegrees(
                 atan2(velocityYPhys.toDouble(), velocityXPhys.toDouble())
@@ -1051,7 +1134,50 @@ class ObjectTrackingEngine(
             rawClassId = track.rawClassId,
             rawLabel = track.rawLabel,
             rawConfidence = track.rawConfidence,
-            cameraStale = track.cameraStale
+            cameraStale = track.cameraStale,
+            ageMs = (nowMs - track.firstSeenMs).coerceAtLeast(0L)
+        )
+    }
+
+    /** Sky mode lowers only the stable-class confidence for AIRPLANE and BIRD. */
+    private fun minStableConfidenceFor(classId: Int?): Float {
+        return if (observationMode == ObservationMode.SKY &&
+            SkyObservationPolicy.isPriorityClass(classId)
+        ) {
+            config.skyPriorityMinClassConfidence
+        } else {
+            config.minStableClassConfidence
+        }
+    }
+
+    private fun minDirectionSpeed(): Float =
+        if (observationMode == ObservationMode.SKY) SKY_MIN_DIRECTION_SPEED else MIN_DIRECTION_SPEED
+
+    /** True when [det] and the given box describe one small sky object. */
+    private fun isSkyDuplicate(
+        det: TrackObservation,
+        otherClassId: Int?,
+        otherX: Float,
+        otherY: Float,
+        otherW: Float,
+        otherH: Float
+    ): Boolean {
+        if (observationMode != ObservationMode.SKY) return false
+        return SkyDuplicatePolicy.areDuplicateBoxes(
+            classIdA = det.classId,
+            centerAX = det.centerX,
+            centerAY = det.centerY,
+            widthA = det.widthNorm,
+            heightA = det.heightNorm,
+            classIdB = otherClassId,
+            centerBX = otherX,
+            centerBY = otherY,
+            widthB = otherW,
+            heightB = otherH,
+            frameAspect = frameAspect,
+            centerFactor = config.skyDuplicateCenterFactor,
+            maxDistanceNorm = config.skyDuplicateMaxDistanceNorm,
+            sizeRatioLimit = config.skyDuplicateSizeRatioLimit
         )
     }
 
@@ -1132,6 +1258,7 @@ class ObjectTrackingEngine(
         const val MIN_CONFIDENCE = 0.02f
         /** Frame-height units per second below which a direction is not reported. */
         const val MIN_DIRECTION_SPEED = 0.08f
+        const val SKY_MIN_DIRECTION_SPEED = 0.04f
         /** Frame-height units below which a detection shift carries no direction. */
         const val MIN_DIRECTION_DISTANCE = 0.012f
         const val MIN_LOCK_RADIUS_NORM = 0.01f

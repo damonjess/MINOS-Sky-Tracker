@@ -67,6 +67,9 @@ import com.example.minosskytracker.camera.formatZoomRatio
 import com.example.minosskytracker.motion.MotionAnalyzerController
 import com.example.minosskytracker.motion.MotionDetection
 import com.example.minosskytracker.motion.MotionSensitivity
+import com.example.minosskytracker.sky.ObservationMode
+import com.example.minosskytracker.sky.SkyObservationTelemetry
+import com.example.minosskytracker.sky.SkyTelemetry
 import com.example.minosskytracker.tracking.TargetLockOutcome
 import com.example.minosskytracker.tracking.TrackedObject
 import com.example.minosskytracker.ui.PreviewMapping
@@ -81,6 +84,7 @@ import com.example.minosskytracker.ui.theme.MINOSSkyTrackerTheme
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -217,6 +221,17 @@ fun MinosHomeScreen() {
         AiStatus.LOADING, AiStatus.UNAVAILABLE -> WarningAmber
     }
     val zoomText = if (zoom.supported) formatZoomRatio(zoom.currentZoom) else "N/A"
+    val observationMode = motion.observationMode
+    val skyMode = observationMode == ObservationMode.SKY
+    val skyTelemetry = SkyObservationTelemetry.summarize(
+        mode = observationMode,
+        tracks = motion.tracks,
+        unclassifiedMotion = motion.unclassifiedMotion,
+        selectedTrackId = selectedTrackId,
+        nowMs = nowElapsed,
+        framesFresh = framesFresh
+    )
+    val selectedTrackIdText = selectedTrackId?.let { formatTrackId(it) } ?: "--"
 
     Column(
         modifier = Modifier
@@ -325,8 +340,12 @@ fun MinosHomeScreen() {
                     .padding(12.dp)
             ) {
                 Text(
-                    text = if (cameraActive) "CAMERA  /  ACTIVE" else "CAMERA  /  NO SIGNAL",
-                    color = if (cameraActive) MinosGreen else WarningAmber,
+                    text = when {
+                        skyMode -> "SKY MODE ACTIVE"
+                        cameraActive -> "CAMERA  /  ACTIVE"
+                        else -> "CAMERA  /  NO SIGNAL"
+                    },
+                    color = if (skyMode || cameraActive) MinosGreen else WarningAmber,
                     fontSize = 10.sp
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -492,6 +511,15 @@ fun MinosHomeScreen() {
         // TRACKING METRICS
         SectionTitle("03  /  SYSTEM TELEMETRY", "METRICS")
 
+        if (skyMode) {
+            SkyObservationPanel(
+                telemetry = skyTelemetry,
+                aiFps = if (aiStatus == AiStatus.ACTIVE) motion.aiFps else 0f,
+                zoomText = zoomText,
+                selectedTrackIdText = selectedTrackIdText
+            )
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -552,6 +580,38 @@ fun MinosHomeScreen() {
 
         // CONTROLS
         SectionTitle("04  /  OPERATIONS", "CONTROLS")
+
+        Text(
+            text = "OBSERVATION MODE",
+            color = MutedGreen,
+            fontSize = 9.sp,
+            letterSpacing = 1.sp
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            for (mode in ObservationMode.entries) {
+                SensitivityButton(
+                    modifier = Modifier.weight(1f),
+                    label = mode.label,
+                    selected = observationMode == mode
+                ) {
+                    controller.setObservationMode(mode)
+                }
+            }
+        }
+
+        Text(
+            text = if (skyMode) {
+                "SKY  •  AIRPLANE + BIRD PRIORITY  •  UNKNOWN MOVING SEPARATE"
+            } else {
+                "GENERAL  •  EXISTING OBJECT DETECTION"
+            },
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
 
         ControlButton(
             modifier = Modifier.fillMaxWidth(),
@@ -633,6 +693,177 @@ fun MinosHomeScreen() {
 }
 
 private fun formatTrackId(id: Long): String = String.format(Locale.US, "%02d", id)
+
+@Composable
+private fun SkyObservationPanel(
+    telemetry: SkyTelemetry,
+    aiFps: Float,
+    zoomText: String,
+    selectedTrackIdText: String
+) {
+    val selectedColor = when {
+        telemetry.selectedPredicted -> WarningAmber
+        telemetry.selectedObserved -> MinosGreen
+        else -> MutedGreen
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Panel)
+            .border(1.dp, BorderGreen, RoundedCornerShape(8.dp))
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "SKY MODE ACTIVE",
+                color = MinosGreen,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = String.format(Locale.US, "PRED %02d", telemetry.predictedTargets),
+                color = if (telemetry.predictedTargets > 0) WarningAmber else MutedGreen,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SkyMetricTile(
+                modifier = Modifier.weight(1f),
+                label = "CONFIRMED",
+                value = String.format(Locale.US, "%02d", telemetry.confirmedTargets)
+            )
+            SkyMetricTile(
+                modifier = Modifier.weight(1f),
+                label = "AIRPLANE",
+                value = String.format(Locale.US, "%02d", telemetry.airplaneCount)
+            )
+            SkyMetricTile(
+                modifier = Modifier.weight(1f),
+                label = "BIRD",
+                value = String.format(Locale.US, "%02d", telemetry.birdCount)
+            )
+            SkyMetricTile(
+                modifier = Modifier.weight(1f),
+                label = "UNKNOWN MOVING",
+                value = String.format(Locale.US, "%02d", telemetry.unknownMovingCount)
+            )
+        }
+
+        Text(
+            text = String.format(
+                Locale.US,
+                "AI INFERENCE FPS  %.1f  •  CAMERA ZOOM  %s",
+                aiFps,
+                zoomText
+            ),
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
+
+        Text(
+            text = "SELECTED TARGET ID  $selectedTrackIdText  •  TRACKING STATUS  ${telemetry.selectedStatus}",
+            color = selectedColor,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        if (telemetry.selectedTrackId != null) {
+            val label = telemetry.selectedLabel ?: "UNKNOWN"
+            val stability = if (telemetry.selectedClassStable) "STABLE" else "UNSTABLE"
+            val direction = SkyObservationTelemetry.formatDirection(
+                telemetry.selectedDirectionDegrees
+            )
+            val duration = SkyObservationTelemetry.formatSeconds(telemetry.selectedDurationMs)
+            val age = SkyObservationTelemetry.formatSeconds(
+                telemetry.selectedLastObservedAgeMs
+            )
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "T%s  %s  %d%%  CLASS %s  DIR %s  DUR %s  LAST OBS %s AGO",
+                    formatTrackId(telemetry.selectedTrackId),
+                    label,
+                    (telemetry.selectedConfidence * 100f).roundToInt(),
+                    stability,
+                    direction,
+                    duration,
+                    age
+                ),
+                color = selectedColor,
+                fontSize = 8.sp
+            )
+            Text(
+                text = when {
+                    telemetry.selectedPredicted ->
+                        "PREDICTED POSITION  •  NOT A FRESH DETECTION"
+                    telemetry.selectedObserved ->
+                        "OBSERVED POSITION  •  CONFIRMED TRACK"
+                    else -> telemetry.selectedStatus
+                },
+                color = selectedColor,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Bold
+            )
+        } else {
+            Text(
+                text = "NO TARGET SELECTED  •  TRACKING IDLE",
+                color = MutedGreen,
+                fontSize = 8.sp
+            )
+        }
+
+        Text(
+            text = String.format(
+                Locale.US,
+                "UNKNOWN MOTION-ONLY  %02d  •  RECORDED SEPARATELY",
+                telemetry.unclassifiedMotionCount
+            ),
+            color = DiagnosticCyan,
+            fontSize = 8.sp
+        )
+    }
+}
+
+@Composable
+private fun SkyMetricTile(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF10251A))
+            .border(1.dp, BorderGreen, RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = MutedGreen,
+            fontSize = 7.sp,
+            maxLines = 1
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = value,
+            color = MinosGreen,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
 
 /**
  * Preview overlay layer: grid, persistent AI track boxes, optional Phase 2A motion
