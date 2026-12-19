@@ -2,6 +2,7 @@ package com.example.minosskytracker.sky
 
 import com.example.minosskytracker.ai.CocoLabels
 import com.example.minosskytracker.motion.MotionDetection
+import com.example.minosskytracker.tracking.FRESH_OBSERVATION_MS
 import com.example.minosskytracker.tracking.TrackStatus
 import com.example.minosskytracker.tracking.TrackedObject
 import com.example.minosskytracker.tracking.UNKNOWN_CLASS_LABEL
@@ -10,14 +11,15 @@ import java.util.Locale
 /** Read-only numbers for the Sky Observation panel and diagnostic logs. */
 data class SkyTelemetry(
     val active: Boolean = false,
-    /** Fresh CONFIRMED targets only. Coasting predictions are counted separately. */
+    /** Freshly observed CONFIRMED targets only. Coasting or stale predictions are separate. */
     val confirmedTargets: Int = 0,
     val airplaneCount: Int = 0,
     val birdCount: Int = 0,
-    /** Confirmed AI tracks whose stable label is UNKNOWN. */
+    /** Freshly observed AI tracks whose stable label is UNKNOWN. */
     val unknownMovingCount: Int = 0,
+    /** Freshly observed AI tracks with a stable non-sky class such as KITE or BOTTLE. */
     val otherConfirmedCount: Int = 0,
-    /** Amber COASTING predictions. These are not fresh detections. */
+    /** Amber predicted tracks: COASTING or confirmed tracks with a stale observation. */
     val predictedTargets: Int = 0,
     /** Separate motion-only regions that do not overlap an AI track. */
     val unclassifiedMotionCount: Int = 0,
@@ -54,33 +56,35 @@ object SkyObservationTelemetry {
         } else {
             emptyList()
         }
-        val observed = displayable.filter { it.status == TrackStatus.CONFIRMED }
-        val predicted = displayable.filter { it.status == TrackStatus.COASTING }
+        // A projected box after an AI stall is not a fresh observation: count it as
+        // predicted, not confirmed.
+        val observed = displayable.filter { isObservedNow(it, nowMs) }
+        val predicted = displayable.filter { !isObservedNow(it, nowMs) }
         val airplane = observed.count { it.label == AIRPLANE_LABEL }
         val bird = observed.count { it.label == BIRD_LABEL }
         val unknown = observed.count { it.label == UNKNOWN_CLASS_LABEL }
         val other = (observed.size - airplane - bird - unknown).coerceAtLeast(0)
 
         val selected = selectedTrackId?.let { id -> tracks.firstOrNull { it.id == id } }
+        val selectedObservedNow = framesFresh &&
+            selected != null &&
+            isObservedNow(selected, nowMs)
+        val selectedPredictedNow = framesFresh &&
+            selected != null &&
+            selected.isOverlayVisible &&
+            !selectedObservedNow
         val status = when {
             selectedTrackId == null || selected == null -> "IDLE"
+            !framesFresh -> "LOCKED / STALE"
             selected.cameraStale -> "LOCKED / STALE"
-            selected.status == TrackStatus.CONFIRMED -> "LOCKED / OBSERVED"
-            selected.status == TrackStatus.COASTING -> "LOCKED / PREDICTED"
+            selectedObservedNow -> "LOCKED / OBSERVED"
+            selected.status == TrackStatus.CONFIRMED ||
+                selected.status == TrackStatus.COASTING -> "LOCKED / PREDICTED"
             selected.status == TrackStatus.LOST || selected.status == TrackStatus.EXPIRED ->
                 "LOCKED / LOST"
             selected.status == TrackStatus.TENTATIVE -> "LOCKED / TENTATIVE"
             else -> "LOCKED"
         }
-        val observedNow = framesFresh &&
-            selected != null &&
-            selected.status == TrackStatus.CONFIRMED &&
-            !selected.cameraStale &&
-            selected.isOverlayVisible
-        val predictedNow = framesFresh &&
-            selected != null &&
-            selected.isPredicted &&
-            selected.isOverlayVisible
         val durationMs = if (selected != null) {
             (nowMs - selected.firstSeenMs).coerceAtLeast(0L)
         } else {
@@ -103,8 +107,8 @@ object SkyObservationTelemetry {
             unclassifiedMotionCount = if (framesFresh) unclassifiedMotion.size else 0,
             selectedTrackId = selectedTrackId,
             selectedStatus = status,
-            selectedObserved = observedNow,
-            selectedPredicted = predictedNow,
+            selectedObserved = selectedObservedNow,
+            selectedPredicted = selectedPredictedNow,
             selectedLabel = selected?.label,
             selectedClassStable = selected?.classStable == true,
             selectedConfidence = selected?.confidence ?: 0f,
@@ -113,6 +117,14 @@ object SkyObservationTelemetry {
             selectedLastObservedAgeMs = observedAgeMs
         )
     }
+
+    /** True only for a displayable AI track backed by a recent real detection. */
+    private fun isObservedNow(track: TrackedObject, nowMs: Long): Boolean =
+        track.isOverlayVisible &&
+            track.status == TrackStatus.CONFIRMED &&
+            track.consecutiveMissed == 0 &&
+            !track.cameraStale &&
+            (nowMs - track.lastObservationMs).coerceAtLeast(0L) <= FRESH_OBSERVATION_MS
 
     /** Screen-relative movement direction. 0 degrees is right, 90 is down. */
     fun formatDirection(degrees: Float?): String {

@@ -341,11 +341,12 @@ fun MinosHomeScreen() {
             ) {
                 Text(
                     text = when {
-                        skyMode -> "SKY MODE ACTIVE"
+                        skyMode && cameraActive -> "SKY MODE ACTIVE"
+                        skyMode -> "SKY MODE  /  NO SIGNAL"
                         cameraActive -> "CAMERA  /  ACTIVE"
                         else -> "CAMERA  /  NO SIGNAL"
                     },
-                    color = if (skyMode || cameraActive) MinosGreen else WarningAmber,
+                    color = if (cameraActive) MinosGreen else WarningAmber,
                     fontSize = 10.sp
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -703,7 +704,7 @@ private fun SkyObservationPanel(
 ) {
     val selectedColor = when {
         telemetry.selectedPredicted -> WarningAmber
-        telemetry.selectedObserved -> MinosGreen
+        telemetry.selectedObserved -> HighlightGreen
         else -> MutedGreen
     }
     Column(
@@ -758,6 +759,18 @@ private fun SkyObservationPanel(
                 modifier = Modifier.weight(1f),
                 label = "UNKNOWN MOVING",
                 value = String.format(Locale.US, "%02d", telemetry.unknownMovingCount)
+            )
+        }
+
+        if (telemetry.otherConfirmedCount > 0) {
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "OTHER CONFIRMED  %02d  •  OTHER CLASS",
+                    telemetry.otherConfirmedCount
+                ),
+                color = MutedGreen,
+                fontSize = 8.sp
             )
         }
 

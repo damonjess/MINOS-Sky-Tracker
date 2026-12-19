@@ -66,6 +66,11 @@ class ObjectTrackingEngine(
         var lastObservedCenterY: Float,
         var lastObservedWidthNorm: Float,
         var lastObservedHeightNorm: Float,
+        /** First observation position, translated with camera compensation. */
+        var originX: Float,
+        var originY: Float,
+        /** Largest frame-height distance from the origin seen so far. */
+        var maxDisplacementNorm: Float,
         var previousCenterX: Float,
         var previousCenterY: Float,
         val kalman: KalmanTracker,
@@ -101,6 +106,7 @@ class ObjectTrackingEngine(
     private val assignment = IntArray(MAX_ASSIGNMENT)
     private val trackMatch = IntArray(MAX_TRACKS)
     private val detectionMatched = BooleanArray(MAX_DETECTIONS)
+    private val claimedDetections = BooleanArray(MAX_DETECTIONS)
 
     /** Select the tracking profile. Tracks and IDs are kept across a mode switch. */
     @Synchronized
@@ -236,9 +242,27 @@ class ObjectTrackingEngine(
             val elapsed = nowMs - track.lastObservationMs
             when (track.status) {
                 TrackStatus.TENTATIVE -> {
-                    if (track.observationCount >= config.confirmHits &&
-                        track.framesTracked <= config.confirmWindowFrames
-                    ) {
+                    // Sky mode rejects static AI clutter: the track must show real motion
+                    // before it can confirm. A stationary candidate stays tentative until
+                    // the stationary timeout, so a slow target can still confirm later.
+                    val skyAi = observationMode == ObservationMode.SKY && track.aiOrigin
+                    val hitsMet = track.observationCount >= config.confirmHits
+                    val confirmNow = if (skyAi) {
+                        hitsMet &&
+                            track.consecutiveMissed <= config.maxTentativeMisses &&
+                            track.maxDisplacementNorm >= config.skyMinTrackMotionNorm
+                    } else {
+                        hitsMet && track.framesTracked <= config.confirmWindowFrames
+                    }
+                    val stationaryTimeout = skyAi &&
+                        hitsMet &&
+                        nowMs - track.firstSeenMs >= config.skyStationaryDropMs
+                    val windowExpired = if (skyAi) {
+                        !hitsMet && track.framesTracked >= config.confirmWindowFrames
+                    } else {
+                        track.framesTracked >= config.confirmWindowFrames
+                    }
+                    if (confirmNow) {
                         track.status = TrackStatus.CONFIRMED
                         log(
                             String.format(
@@ -250,7 +274,20 @@ class ObjectTrackingEngine(
                                 nowMs
                             )
                         )
-                    } else if (track.framesTracked >= config.confirmWindowFrames ||
+                    } else if (stationaryTimeout) {
+                        iterator.remove()
+                        track.status = TrackStatus.EXPIRED
+                        log(
+                            String.format(
+                                Locale.US,
+                                "dropped-tentative id=%d reason=stationary observations=%d frames=%d nowMs=%d",
+                                track.id,
+                                track.observationCount,
+                                track.framesTracked,
+                                nowMs
+                            )
+                        )
+                    } else if (windowExpired ||
                         track.consecutiveMissed > config.maxTentativeMisses
                     ) {
                         iterator.remove()
@@ -327,7 +364,7 @@ class ObjectTrackingEngine(
         var createdThisFrame = 0
         val maxTracks = min(config.maxTracks, MAX_TRACKS)
         val maxTentative = min(config.maxTentativeTracks, maxTracks)
-        val claimedDetections = BooleanArray(detectionCount) { detectionMatched[it] }
+        for (j in 0 until detectionCount) claimedDetections[j] = detectionMatched[j]
         for (j in 0 until detectionCount) {
             if (detectionMatched[j]) continue
             if (createdThisFrame >= config.maxNewTracksPerFrame) break
@@ -673,6 +710,8 @@ class ObjectTrackingEngine(
             track.kalman.translate(shiftXNorm, shiftYNorm)
             track.lastObservedCenterX += shiftXNorm
             track.lastObservedCenterY += shiftYNorm
+            track.originX += shiftXNorm
+            track.originY += shiftYNorm
             track.previousCenterX += shiftXNorm
             track.previousCenterY += shiftYNorm
         }
@@ -857,6 +896,13 @@ class ObjectTrackingEngine(
         val wasReacquired = oldStatus == TrackStatus.COASTING || oldStatus == TrackStatus.LOST
 
         track.kalman.update(det.centerX, det.centerY)
+        val displacement = hypot(
+            (track.kalman.x - track.originX) * frameAspect,
+            track.kalman.y - track.originY
+        )
+        if (displacement > track.maxDisplacementNorm) {
+            track.maxDisplacementNorm = displacement
+        }
         val sizeAlpha = config.sizeSmoothingAlpha.coerceIn(0.05f, 1f)
         track.widthNorm = track.widthNorm * (1f - sizeAlpha) + det.widthNorm * sizeAlpha
         track.heightNorm = track.heightNorm * (1f - sizeAlpha) + det.heightNorm * sizeAlpha
@@ -1036,6 +1082,9 @@ class ObjectTrackingEngine(
             lastObservedCenterY = det.centerY,
             lastObservedWidthNorm = det.widthNorm,
             lastObservedHeightNorm = det.heightNorm,
+            originX = det.centerX,
+            originY = det.centerY,
+            maxDisplacementNorm = 0f,
             previousCenterX = det.centerX,
             previousCenterY = det.centerY,
             kalman = kalman,
@@ -1135,7 +1184,8 @@ class ObjectTrackingEngine(
             rawLabel = track.rawLabel,
             rawConfidence = track.rawConfidence,
             cameraStale = track.cameraStale,
-            ageMs = (nowMs - track.firstSeenMs).coerceAtLeast(0L)
+            ageMs = (nowMs - track.firstSeenMs).coerceAtLeast(0L),
+            lastObservationAgeMs = (nowMs - track.lastObservationMs).coerceAtLeast(0L)
         )
     }
 
@@ -1177,7 +1227,10 @@ class ObjectTrackingEngine(
             frameAspect = frameAspect,
             centerFactor = config.skyDuplicateCenterFactor,
             maxDistanceNorm = config.skyDuplicateMaxDistanceNorm,
-            sizeRatioLimit = config.skyDuplicateSizeRatioLimit
+            sizeRatioLimit = config.skyDuplicateSizeRatioLimit,
+            // Any class pair can refer to one physical object. This check only stops a
+            // second track ID from starting, so cross-class suppression is safe here.
+            allowCrossClass = true
         )
     }
 

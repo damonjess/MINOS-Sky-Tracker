@@ -120,6 +120,10 @@ class YoloV8Decoder(
                     suppressed = true
                     break
                 }
+                // In Sky mode an AIRPLANE/BIRD label pair can describe one small object.
+                val priorityPair = profile.mergePriorityCrossClassDuplicates &&
+                    candidate.classId in profile.priorityClassIds &&
+                    k.classId in profile.priorityClassIds
                 if (SkyDuplicatePolicy.areDuplicateBoxes(
                         classIdA = candidate.classId,
                         centerAX = candidate.box.centerX,
@@ -134,7 +138,8 @@ class YoloV8Decoder(
                         frameAspect = aspect,
                         centerFactor = profile.duplicateCenterFactor,
                         maxDistanceNorm = profile.duplicateMaxDistanceNorm,
-                        sizeRatioLimit = profile.duplicateSizeRatioLimit
+                        sizeRatioLimit = profile.duplicateSizeRatioLimit,
+                        allowCrossClass = priorityPair
                     )
                 ) {
                     suppressed = true

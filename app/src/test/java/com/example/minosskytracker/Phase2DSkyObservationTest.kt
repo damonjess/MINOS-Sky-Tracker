@@ -1,5 +1,6 @@
 package com.example.minosskytracker
 
+import com.example.minosskytracker.ai.AiDetection
 import com.example.minosskytracker.ai.LetterboxTransform
 import com.example.minosskytracker.ai.YoloV8Decoder
 import com.example.minosskytracker.motion.GrayFrame
@@ -10,6 +11,8 @@ import com.example.minosskytracker.motion.UnclassifiedMotionFilter
 import com.example.minosskytracker.sky.ObservationMode
 import com.example.minosskytracker.sky.SkyObservationPolicy
 import com.example.minosskytracker.sky.SkyObservationTelemetry
+import com.example.minosskytracker.sky.SkyTiling
+import com.example.minosskytracker.tracking.FRESH_OBSERVATION_MS
 import com.example.minosskytracker.tracking.ObjectTrackingEngine
 import com.example.minosskytracker.tracking.TrackDetection
 import com.example.minosskytracker.tracking.TrackStatus
@@ -171,7 +174,8 @@ class Phase2DSkyObservationTest {
         var skyResult: TrackingFrameResult? = null
         var t = 0L
         for (i in 0 until 3) {
-            val det = aiDet(0.50f, 0.50f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD")
+            // A real sky target moves; Sky mode requires motion evidence to confirm.
+            val det = aiDet(0.50f + i * 0.008f, 0.50f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD")
             generalResult = update(general, listOf(det), t)
             skyResult = update(sky, listOf(det), t)
             t += aiFrameMs
@@ -276,7 +280,8 @@ class Phase2DSkyObservationTest {
         var last: TrackingFrameResult? = null
         for (step in 1..8) {
             val shift = step * 2
-            val objectX = 40 + shift
+            // The bird moves across the frame on its own, in addition to camera pan.
+            val objectX = 40 + shift + step * 3
             val frame = texturedScene(w, h, shift, 0, objectX, 80, objectSize = 18)
             val motionResult = motion.analyze(
                 GrayFrame(frame, w, h),
@@ -492,7 +497,7 @@ class Phase2DSkyObservationTest {
                 sky,
                 listOf(
                     aiDet(
-                        0.50f,
+                        0.50f + i * 0.008f,
                         0.50f,
                         w = 0.04f,
                         h = 0.04f,
@@ -524,7 +529,7 @@ class Phase2DSkyObservationTest {
                 priorityEngine,
                 listOf(
                     aiDet(
-                        0.50f,
+                        0.50f + i * 0.008f,
                         0.50f,
                         w = 0.03f,
                         h = 0.03f,
@@ -562,11 +567,12 @@ class Phase2DSkyObservationTest {
         var last: TrackingFrameResult? = null
         var t = 0L
         for (i in 0 until 4) {
+            val dx = i * 0.008f
             last = update(
                 engine,
                 listOf(
-                    aiDet(0.50f, 0.50f, w = 0.02f, h = 0.015f, confidence = 0.34f, classId = 14, label = "BIRD"),
-                    aiDet(0.504f, 0.50f, w = 0.02f, h = 0.015f, confidence = 0.33f, classId = 14, label = "BIRD")
+                    aiDet(0.50f + dx, 0.50f, w = 0.02f, h = 0.015f, confidence = 0.34f, classId = 14, label = "BIRD"),
+                    aiDet(0.504f + dx, 0.50f, w = 0.02f, h = 0.015f, confidence = 0.33f, classId = 14, label = "BIRD")
                 ),
                 t
             )
@@ -585,11 +591,12 @@ class Phase2DSkyObservationTest {
         var t = 0L
         var last: TrackingFrameResult? = null
         for (i in 0 until 4) {
+            val dx = i * 0.008f
             last = update(
                 engine,
                 listOf(
-                    aiDet(0.20f, 0.30f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD"),
-                    aiDet(0.80f, 0.70f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD")
+                    aiDet(0.20f + dx, 0.30f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD"),
+                    aiDet(0.80f - dx, 0.70f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD")
                 ),
                 t
             )
@@ -696,9 +703,12 @@ class Phase2DSkyObservationTest {
             val detections = if (missed) {
                 emptyList()
             } else {
+                // Show real motion first so the Sky stationary gate confirms the targets,
+                // then keep a slow drift for the rest of the sustained run.
+                val lead = minOf(i, 3) * 0.008f
                 listOf(
                     aiDet(
-                        0.20f + 0.0002f * i,
+                        0.20f + lead + 0.0002f * i,
                         0.25f,
                         w = 0.025f,
                         h = 0.025f,
@@ -707,7 +717,7 @@ class Phase2DSkyObservationTest {
                         label = "AIRPLANE"
                     ),
                     aiDet(
-                        0.80f - 0.0002f * i,
+                        0.80f - lead - 0.0002f * i,
                         0.50f,
                         w = 0.020f,
                         h = 0.020f,
@@ -716,7 +726,7 @@ class Phase2DSkyObservationTest {
                         label = "BIRD"
                     ),
                     aiDet(
-                        0.30f + 0.00015f * i,
+                        0.30f + lead + 0.00015f * i,
                         0.75f,
                         w = 0.04f,
                         h = 0.04f,
@@ -767,6 +777,324 @@ class Phase2DSkyObservationTest {
         assertEquals(3, maxTracks)
         assertTrue(maxTrail <= TrackingConfig().maxTrailPoints)
         assertTrue(maxPredictions <= 3)
+    }
+
+    // 11. Image tiling and overlapping regions (evaluation geometry, not enabled live).
+    @Test
+    fun overlappingTilingPlanMapsAndMergesSeamDuplicates() {
+        val tiles = SkyTiling.plan()
+        assertEquals("2x2 tile grid", 4, tiles.size)
+        assertEquals(0f, tiles.minOf { it.left }, 1e-5f)
+        assertEquals(0f, tiles.minOf { it.top }, 1e-5f)
+        assertEquals(1f, tiles.maxOf { it.right }, 1e-5f)
+        assertEquals(1f, tiles.maxOf { it.bottom }, 1e-5f)
+        val topLeft = tiles[0]
+        val topRight = tiles[1]
+        val bottomLeft = tiles[2]
+        val bottomRight = tiles[3]
+        val horizontalOverlap = topLeft.right - topRight.left
+        val verticalOverlap = topLeft.bottom - bottomLeft.top
+        assertTrue("adjacent tiles overlap horizontally: $horizontalOverlap", horizontalOverlap >= 0.1f)
+        assertTrue("adjacent tiles overlap vertically: $verticalOverlap", verticalOverlap >= 0.1f)
+        assertTrue(horizontalOverlap / topLeft.width >= 0.15f)
+        assertTrue(verticalOverlap / topLeft.height >= 0.15f)
+
+        // Tiny AIRPLANE box across the vertical seam: it appears in both top tiles.
+        val frameBox = AiDetection(
+            classId = 4,
+            label = "AIRPLANE",
+            confidence = 0.31f,
+            left = 0.48f,
+            top = 0.28f,
+            right = 0.52f,
+            bottom = 0.32f
+        )
+        val seamDetections = ArrayList<AiDetection>()
+        for (tile in tiles) {
+            if (!tile.contains(0.50f, 0.30f)) continue
+            val local = AiDetection(
+                classId = frameBox.classId,
+                label = frameBox.label,
+                confidence = frameBox.confidence,
+                left = (frameBox.left - tile.left) / tile.width,
+                top = (frameBox.top - tile.top) / tile.height,
+                right = (frameBox.right - tile.left) / tile.width,
+                bottom = (frameBox.bottom - tile.top) / tile.height
+            )
+            seamDetections.addAll(SkyTiling.mapDetections(tile, listOf(local)))
+        }
+        assertEquals("seam box is seen by both overlapping tiles", 2, seamDetections.size)
+        // Simulate small detector differences in the overlap zone.
+        val shiftedSeam = seamDetections[1].copy(
+            classId = 14,
+            label = "BIRD",
+            confidence = 0.30f,
+            left = seamDetections[1].left + 0.004f,
+            right = seamDetections[1].right + 0.004f
+        )
+        val merged = SkyTiling.mergeDetections(
+            listOf(seamDetections[0], shiftedSeam),
+            aspect
+        )
+        assertEquals("tile duplicates merge into one detection", 1, merged.size)
+        assertEquals("stronger AIRPLANE label wins", 4, merged.single().classId)
+        assertEquals(0.48f, merged.single().left, 0.002f)
+        assertEquals(0.52f, merged.single().right, 0.002f)
+
+        // A distinct object in another tile is not merged.
+        val otherLocal = AiDetection(
+            classId = 14,
+            label = "BIRD",
+            confidence = 0.33f,
+            left = 0.20f,
+            top = 0.20f,
+            right = 0.24f,
+            bottom = 0.24f
+        )
+        val all = seamDetections + shiftedSeam +
+            SkyTiling.mapDetections(bottomRight, listOf(otherLocal))
+        val mergedAll = SkyTiling.mergeDetections(all, aspect)
+        assertEquals(2, mergedAll.size)
+        assertTrue(mergedAll.any { it.classId == 14 })
+    }
+
+    @Test
+    fun nearDuplicatePriorityBoxesWithDifferentSkyClassesDoNotCreateTwoIds() {
+        val decoder = YoloV8Decoder()
+        val output = outputWith(
+            BoxSpec(anchor = 0, xc = 320f, yc = 320f, w = 4f, h = 4f, classId = 4, score = 0.38f),
+            BoxSpec(anchor = 1, xc = 322f, yc = 320f, w = 4f, h = 4f, classId = 14, score = 0.36f)
+        )
+        assertEquals(
+            "general NMS keeps the two different-class boxes",
+            2,
+            decoder.decode(output, portraitTransform).size
+        )
+        val skyDetections = decoder.decode(
+            output,
+            portraitTransform,
+            SkyObservationPolicy.SKY_PROFILE
+        )
+        assertEquals("sky mode merges the AIRPLANE/BIRD pair", 1, skyDetections.size)
+        assertEquals("AIRPLANE", skyDetections.single().label)
+
+        val engine = skyEngine()
+        var t = 0L
+        var last: TrackingFrameResult? = null
+        for (i in 0 until 4) {
+            val dx = i * 0.008f
+            last = update(
+                engine,
+                listOf(
+                    aiDet(0.50f + dx, 0.50f, w = 0.02f, h = 0.02f, confidence = 0.38f, classId = 4, label = "AIRPLANE"),
+                    aiDet(0.506f + dx, 0.50f, w = 0.02f, h = 0.02f, confidence = 0.34f, classId = 14, label = "BIRD")
+                ),
+                t
+            )
+            t += aiFrameMs
+        }
+        assertEquals("one physical object must have one ID", 1, last!!.tracks.size)
+        val track = last!!.tracks.single()
+        assertEquals(TrackStatus.CONFIRMED, track.status)
+        assertEquals("AIRPLANE", track.label)
+        assertEquals(1, last!!.confirmedTargetCount)
+    }
+
+    @Test
+    fun duplicateRadiusRuleDoesNotMergeSeparateLargeSkyObjects() {
+        val engine = skyEngine()
+        var t = 0L
+        var last: TrackingFrameResult? = null
+        for (i in 0 until 4) {
+            val dx = i * 0.008f
+            last = update(
+                engine,
+                listOf(
+                    aiDet(0.36f + dx, 0.50f, w = 0.16f, h = 0.16f, confidence = 0.60f, classId = 14, label = "BIRD"),
+                    aiDet(0.46f + dx, 0.50f, w = 0.16f, h = 0.16f, confidence = 0.60f, classId = 14, label = "BIRD")
+                ),
+                t
+            )
+            t += aiFrameMs
+        }
+        val displayable = last!!.tracks.filter { it.isDisplayable }
+        assertEquals("two separate large birds keep two IDs", 2, displayable.size)
+        assertEquals(2, last!!.confirmedTargetCount)
+    }
+
+    @Test
+    fun stationarySkyAiClutterNeverConfirmsAndIsDroppedButGeneralModeUnchanged() {
+        val sky = skyEngine()
+        val general = ObjectTrackingEngine()
+        var t = 0L
+        var lastSky: TrackingFrameResult? = null
+        var lastGeneral: TrackingFrameResult? = null
+        for (i in 0 until 11) {
+            val det = aiDet(
+                0.50f,
+                0.42f,
+                w = 0.03f,
+                h = 0.03f,
+                confidence = 0.60f,
+                classId = 4,
+                label = "AIRPLANE"
+            )
+            lastSky = update(sky, listOf(det), t)
+            lastGeneral = update(general, listOf(det), t)
+            assertEquals("sky clutter must not confirm at frame $i", 0, lastSky.confirmedTargetCount)
+            assertTrue(lastSky.tracks.none { it.isOverlayVisible })
+            t += aiFrameMs
+        }
+        assertTrue("stationary sky candidate is dropped", lastSky!!.tracks.isEmpty())
+        assertEquals(0, lastSky.confirmedTargetCount)
+        val telemetry = SkyObservationTelemetry.summarize(
+            mode = ObservationMode.SKY,
+            tracks = lastSky.tracks,
+            unclassifiedMotion = emptyList(),
+            selectedTrackId = null,
+            nowMs = t,
+            framesFresh = true
+        )
+        assertEquals(0, telemetry.confirmedTargets)
+        assertEquals(0, telemetry.airplaneCount)
+        assertEquals(0, telemetry.predictedTargets)
+
+        val generalTrack = lastGeneral!!.tracks.single()
+        assertEquals(
+            "general mode keeps its original confirmation",
+            TrackStatus.CONFIRMED,
+            generalTrack.status
+        )
+        assertEquals("AIRPLANE", generalTrack.label)
+        assertEquals(1, lastGeneral!!.confirmedTargetCount)
+    }
+
+    @Test
+    fun stationarySkyAiTrackStaysTentativeUntilItShowsMotion() {
+        val engine = skyEngine()
+        var t = 0L
+        var last: TrackingFrameResult? = null
+        for (i in 0 until 4) {
+            last = update(
+                engine,
+                listOf(
+                    aiDet(0.45f, 0.50f, w = 0.03f, h = 0.03f, confidence = 0.36f, classId = 14, label = "BIRD")
+                ),
+                t
+            )
+            assertEquals(0, last.confirmedTargetCount)
+            assertTrue(last.tracks.none { it.status == TrackStatus.CONFIRMED })
+            t += aiFrameMs
+        }
+        val trackId = last!!.tracks.single().id
+        assertEquals(TrackStatus.TENTATIVE, last!!.tracks.single().status)
+        for (i in 1..3) {
+            last = update(
+                engine,
+                listOf(
+                    aiDet(0.45f + i * 0.015f, 0.50f, w = 0.03f, h = 0.03f, confidence = 0.36f, classId = 14, label = "BIRD")
+                ),
+                t
+            )
+            t += aiFrameMs
+        }
+        val track = last!!.tracks.single()
+        assertEquals(trackId, track.id)
+        assertEquals(TrackStatus.CONFIRMED, track.status)
+        assertEquals("BIRD", track.label)
+        assertTrue(track.isObserved)
+        assertEquals(1, last!!.confirmedTargetCount)
+    }
+
+    @Test
+    fun staleConfirmedSkyTrackIsReportedAsPredictedNotAsFreshObservation() {
+        val engine = skyEngine()
+        var t = 0L
+        var last: TrackingFrameResult? = null
+        for (i in 0 until 3) {
+            last = update(
+                engine,
+                listOf(
+                    aiDet(
+                        0.48f + i * 0.01f,
+                        0.50f,
+                        w = 0.025f,
+                        h = 0.025f,
+                        confidence = 0.34f,
+                        classId = 14,
+                        label = "BIRD"
+                    )
+                ),
+                t
+            )
+            t += aiFrameMs
+        }
+        val fresh = last!!.tracks.single()
+        val id = fresh.id
+        assertEquals(TrackStatus.CONFIRMED, fresh.status)
+        assertTrue(fresh.isObserved)
+        assertFalse(fresh.isPredicted)
+        assertEquals(id, engine.requestTargetLock())
+
+        // AI results stop. Between AI frames only the Kalman projection advances.
+        val staleAt = 500L + FRESH_OBSERVATION_MS + 1L
+        val staleSnap = engine.predictOnly(staleAt).tracks.single()
+        assertEquals(id, staleSnap.id)
+        assertEquals(
+            "projection must not change tracker status",
+            TrackStatus.CONFIRMED,
+            staleSnap.status
+        )
+        assertTrue(staleSnap.lastObservationAgeMs > FRESH_OBSERVATION_MS)
+        assertFalse("stale projection is not a fresh observation", staleSnap.isObserved)
+        assertTrue(staleSnap.isPredicted)
+        assertEquals(TrackOverlayStyle.AI_COASTING_PRED, overlayStyle(staleSnap, selected = false))
+        assertEquals(TrackOverlayStyle.AI_COASTING_PRED, overlayStyle(staleSnap, selected = true))
+        assertTrue(formatTrackOverlayLabel(staleSnap, selected = false).endsWith(" PRED"))
+
+        val telemetry = SkyObservationTelemetry.summarize(
+            mode = ObservationMode.SKY,
+            tracks = listOf(staleSnap),
+            unclassifiedMotion = emptyList(),
+            selectedTrackId = id,
+            nowMs = staleAt,
+            framesFresh = true
+        )
+        assertEquals(0, telemetry.confirmedTargets)
+        assertEquals(0, telemetry.birdCount)
+        assertEquals(1, telemetry.predictedTargets)
+        assertFalse(telemetry.selectedObserved)
+        assertTrue(telemetry.selectedPredicted)
+        assertEquals("LOCKED / PREDICTED", telemetry.selectedStatus)
+
+        val staleFrames = SkyObservationTelemetry.summarize(
+            mode = ObservationMode.SKY,
+            tracks = listOf(staleSnap),
+            unclassifiedMotion = emptyList(),
+            selectedTrackId = id,
+            nowMs = staleAt,
+            framesFresh = false
+        )
+        assertEquals("LOCKED / STALE", staleFrames.selectedStatus)
+        assertFalse(staleFrames.selectedObserved)
+        assertFalse(staleFrames.selectedPredicted)
+        assertEquals(0, staleFrames.confirmedTargets)
+        assertEquals(0, staleFrames.predictedTargets)
+
+        // A fresh AI detection renews the same track ID and observed state.
+        val renewed = update(
+            engine,
+            listOf(
+                aiDet(0.55f, 0.50f, w = 0.025f, h = 0.025f, confidence = 0.35f, classId = 14, label = "BIRD")
+            ),
+            staleAt + 50L
+        )
+        val track = renewed.tracks.single()
+        assertEquals(id, track.id)
+        assertEquals(TrackStatus.CONFIRMED, track.status)
+        assertTrue(track.isObserved)
+        assertFalse(track.isPredicted)
+        assertEquals(TrackOverlayStyle.AI_CONFIRMED_SELECTED, overlayStyle(track, selected = true))
     }
 
     @Test

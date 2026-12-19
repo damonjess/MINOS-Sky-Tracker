@@ -57,9 +57,9 @@ fun planCameraOverlays(
 /** Colour role for a displayable AI track, or null when the track must not be drawn. */
 fun overlayStyle(track: TrackedObject, selected: Boolean): TrackOverlayStyle? = when {
     !track.isOverlayVisible -> null
+    track.isPredicted -> TrackOverlayStyle.AI_COASTING_PRED
     track.status == TrackStatus.CONFIRMED && selected -> TrackOverlayStyle.AI_CONFIRMED_SELECTED
     track.status == TrackStatus.CONFIRMED -> TrackOverlayStyle.AI_CONFIRMED
-    track.status == TrackStatus.COASTING -> TrackOverlayStyle.AI_COASTING_PRED
     else -> null
 }
 
@@ -83,6 +83,6 @@ fun formatTrackOverlayLabel(
                 .append(String.format(Locale.US, "%d%%", (track.confidence * 100f).roundToInt()))
         }
     }
-    if (track.status == TrackStatus.COASTING) builder.append(" PRED")
+    if (track.isPredicted) builder.append(" PRED")
     return builder.toString()
 }

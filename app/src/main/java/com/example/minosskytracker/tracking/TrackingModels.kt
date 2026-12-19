@@ -6,6 +6,12 @@ import kotlin.math.hypot
 /** Displayed class when a detection does not have a stable, consistent class. */
 const val UNKNOWN_CLASS_LABEL = "UNKNOWN"
 
+/**
+ * Maximum age of the last real detection for a track to count as freshly observed.
+ * It matches the coast window: after this age a projected box is shown as a prediction.
+ */
+const val FRESH_OBSERVATION_MS = 1200L
+
 /** Common view of a detection that the tracker can associate with a track. */
 interface TrackObservation {
     val centerX: Float
@@ -108,16 +114,28 @@ data class TrackedObject(
     /** True when substantial camera movement invalidated this track's old coordinates. */
     val cameraStale: Boolean = false,
     /** Elapsed time since the track was first seen, filled by tracker snapshots. */
-    val ageMs: Long = 0L
+    val ageMs: Long = 0L,
+    /** Elapsed time since [lastObservationMs], filled by tracker snapshots. */
+    val lastObservationAgeMs: Long = 0L
 ) {
     /** Speed in normalised frame units per second (root sum of squares of velocity). */
     val speedPerSecond: Float get() = hypot(velocityX, velocityY)
 
-    /** True when the box is a coasting prediction rather than a fresh observation. */
-    val isPredicted: Boolean get() = status == TrackStatus.COASTING
+    /** True when the box is a prediction (coasting or stale), not a fresh observation. */
+    val isPredicted: Boolean
+        get() = status == TrackStatus.COASTING ||
+            (status == TrackStatus.CONFIRMED && !isObserved)
 
-    /** True only when the box is backed by a fresh observation in the latest frame. */
-    val isObserved: Boolean get() = status == TrackStatus.CONFIRMED
+    /**
+     * True only when the box is backed by a fresh observation: CONFIRMED, not missing
+     * since the last processed frame, not camera-stale, and last seen within
+     * [FRESH_OBSERVATION_MS]. A projected box after an AI stall is NOT observed.
+     */
+    val isObserved: Boolean
+        get() = status == TrackStatus.CONFIRMED &&
+            consecutiveMissed == 0 &&
+            !cameraStale &&
+            lastObservationAgeMs <= FRESH_OBSERVATION_MS
 
     /** True when this track came from an AI detection, not a Phase 2A motion region. */
     val isAiTrack: Boolean
@@ -170,6 +188,9 @@ data class TrackingConfig(
     val skyDuplicateMaxDistanceNorm: Float =
         SkyObservationPolicy.SKY_DUPLICATE_MAX_DISTANCE_NORM,
     val skyDuplicateSizeRatioLimit: Float = SkyObservationPolicy.SKY_DUPLICATE_SIZE_RATIO,
+    // Sky Observation mode stationary-clutter gate before confirmation.
+    val skyMinTrackMotionNorm: Float = SkyObservationPolicy.SKY_MIN_TRACK_MOTION_NORM,
+    val skyStationaryDropMs: Long = SkyObservationPolicy.SKY_STATIONARY_DROP_MS,
     // Camera-motion awareness, in frame-height units per processed motion frame.
     val cameraMotionSingleNorm: Float = 0.022f,
     val cameraMotionAccumNorm: Float = 0.035f,
