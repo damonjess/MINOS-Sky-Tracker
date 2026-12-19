@@ -33,7 +33,8 @@ import kotlin.math.min
  */
 class ObjectTrackingEngine(
     private val config: TrackingConfig = TrackingConfig(),
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    private val onEvent: (TrackingEvent) -> Unit = {}
 ) {
 
     private data class ClassObservation(
@@ -157,6 +158,12 @@ class ObjectTrackingEngine(
                                 nowMs
                             )
                         )
+                        emit(
+                            TrackingEventType.DROPPED_TENTATIVE,
+                            nowMs,
+                            track.id,
+                            "reason=stale-before-frame"
+                        )
                         continue
                     }
                     if (track.id == selectedTrackId) lockLost = track.id
@@ -168,6 +175,12 @@ class ObjectTrackingEngine(
                             track.id,
                             nowMs
                         )
+                    )
+                    emit(
+                        TrackingEventType.EXPIRED,
+                        nowMs,
+                        track.id,
+                        "reason=stale-before-frame"
                     )
                 }
             }
@@ -231,7 +244,7 @@ class ObjectTrackingEngine(
             if (match >= 0) {
                 applyObservation(track, detections[match], nowMs)
             } else {
-                applyMiss(track)
+                applyMiss(track, nowMs)
             }
         }
 
@@ -274,6 +287,17 @@ class ObjectTrackingEngine(
                                 nowMs
                             )
                         )
+                        emit(
+                            TrackingEventType.CONFIRMED,
+                            nowMs,
+                            track.id,
+                            String.format(
+                                Locale.US,
+                                "observations=%d frames=%d",
+                                track.observationCount,
+                                track.framesTracked
+                            )
+                        )
                     } else if (stationaryTimeout) {
                         iterator.remove()
                         track.status = TrackStatus.EXPIRED
@@ -285,6 +309,17 @@ class ObjectTrackingEngine(
                                 track.observationCount,
                                 track.framesTracked,
                                 nowMs
+                            )
+                        )
+                        emit(
+                            TrackingEventType.DROPPED_TENTATIVE,
+                            nowMs,
+                            track.id,
+                            String.format(
+                                Locale.US,
+                                "reason=stationary observations=%d frames=%d",
+                                track.observationCount,
+                                track.framesTracked
                             )
                         )
                     } else if (windowExpired ||
@@ -300,6 +335,17 @@ class ObjectTrackingEngine(
                                 track.observationCount,
                                 track.framesTracked,
                                 nowMs
+                            )
+                        )
+                        emit(
+                            TrackingEventType.DROPPED_TENTATIVE,
+                            nowMs,
+                            track.id,
+                            String.format(
+                                Locale.US,
+                                "observations=%d frames=%d",
+                                track.observationCount,
+                                track.framesTracked
                             )
                         )
                     }
@@ -321,6 +367,12 @@ class ObjectTrackingEngine(
                                 nowMs
                             )
                         )
+                        emit(
+                            TrackingEventType.EXPIRED,
+                            nowMs,
+                            track.id,
+                            "lastObservationMs=${track.lastObservationMs}"
+                        )
                     } else if (elapsed > config.coastMaxMs) {
                         track.status = TrackStatus.LOST
                         track.confidence = (track.confidence * 0.5f).coerceAtLeast(MIN_CONFIDENCE)
@@ -333,6 +385,7 @@ class ObjectTrackingEngine(
                                 nowMs
                             )
                         )
+                        emit(TrackingEventType.LOST, nowMs, track.id, "elapsedMs=$elapsed")
                     }
                 }
 
@@ -349,6 +402,12 @@ class ObjectTrackingEngine(
                                 track.lastObservationMs,
                                 nowMs
                             )
+                        )
+                        emit(
+                            TrackingEventType.EXPIRED,
+                            nowMs,
+                            track.id,
+                            "lastObservationMs=${track.lastObservationMs}"
                         )
                     }
                 }
@@ -423,6 +482,18 @@ class ObjectTrackingEngine(
                             nowMs
                         )
                     )
+                    emit(
+                        TrackingEventType.SUPPRESSED_DUPLICATE,
+                        nowMs,
+                        null,
+                        String.format(
+                            Locale.US,
+                            "class=%s cx=%.3f cy=%.3f",
+                            det.label ?: UNKNOWN_CLASS_LABEL,
+                            det.centerX,
+                            det.centerY
+                        )
+                    )
                     continue
                 }
             }
@@ -447,6 +518,12 @@ class ObjectTrackingEngine(
                         evicted.id,
                         nowMs
                     )
+                )
+                emit(
+                    TrackingEventType.EXPIRED,
+                    nowMs,
+                    evicted.id,
+                    "reason=evicted-for-new-track"
                 )
             }
             tracks.add(createTrack(det, nowMs))
@@ -473,6 +550,12 @@ class ObjectTrackingEngine(
                         if (track == null) "removed" else "lost",
                         nowMs
                     )
+                )
+                emit(
+                    TrackingEventType.LOCK_LOST,
+                    nowMs,
+                    selected,
+                    "reason=${if (track == null) "removed" else "lost"}"
                 )
             }
         }
@@ -606,6 +689,12 @@ class ObjectTrackingEngine(
         val chosen = best ?: return null
         selectedTrackId = chosen.id
         log(String.format(Locale.US, "lock-acquired id=%d distance=%.3f", chosen.id, bestDistance))
+        emit(
+            TrackingEventType.LOCK_ACQUIRED,
+            eventNowMs(),
+            chosen.id,
+            String.format(Locale.US, "distance=%.3f", bestDistance)
+        )
         return chosen.id
     }
 
@@ -615,6 +704,7 @@ class ObjectTrackingEngine(
         val id = selectedTrackId ?: return null
         selectedTrackId = null
         log(String.format(Locale.US, "lock-released id=%d", id))
+        emit(TrackingEventType.LOCK_RELEASED, eventNowMs(), id)
         return id
     }
 
@@ -634,8 +724,17 @@ class ObjectTrackingEngine(
         lastUpdateMs = Long.MIN_VALUE
         if (released != null) {
             log(String.format(Locale.US, "lock-released id=%d reason=reset", released))
+            emit(TrackingEventType.LOCK_RELEASED, eventNowMs(), released, "reason=reset")
         }
-        if (count > 0) log("reset cleared=$count")
+        if (count > 0) {
+            log("reset cleared=$count")
+            emit(
+                TrackingEventType.TRACKS_RESET,
+                eventNowMs(),
+                null,
+                "cleared=$count released=${released ?: -1L}"
+            )
+        }
         return released
     }
 
@@ -695,8 +794,15 @@ class ObjectTrackingEngine(
                     nowMs
                 )
             )
+            emit(
+                TrackingEventType.CAMERA_MOTION_RESET,
+                nowMs,
+                null,
+                "tracks=$count released=${released ?: -1L}"
+            )
             if (released != null) {
                 log(String.format(Locale.US, "lock-released id=%d reason=camera-motion", released))
+                emit(TrackingEventType.LOCK_RELEASED, nowMs, released, "reason=camera-motion")
             }
             return CameraMotionOutcome(
                 significant = true,
@@ -724,6 +830,7 @@ class ObjectTrackingEngine(
             cameraShiftSamples.clear()
             if (wasActive) {
                 log(String.format(Locale.US, "camera-motion settled nowMs=%d", nowMs))
+                emit(TrackingEventType.CAMERA_MOTION_SETTLED, nowMs)
             }
             return CameraMotionOutcome()
         }
@@ -748,6 +855,7 @@ class ObjectTrackingEngine(
                 cameraMotionActive = false
                 cameraShiftSamples.clear()
                 log(String.format(Locale.US, "camera-motion settled nowMs=%d", nowMs))
+                emit(TrackingEventType.CAMERA_MOTION_SETTLED, nowMs)
             }
             return CameraMotionOutcome()
         }
@@ -774,6 +882,21 @@ class ObjectTrackingEngine(
                     confidence,
                     staleCount,
                     nowMs
+                )
+            )
+            emit(
+                TrackingEventType.CAMERA_MOTION_SIGNIFICANT,
+                nowMs,
+                null,
+                String.format(
+                    Locale.US,
+                    "shift=(%.3f,%.3f) window=(%.3f,%.3f) confidence=%.2f staleTracks=%d",
+                    shiftXNorm,
+                    shiftYNorm,
+                    sumX,
+                    sumY,
+                    confidence,
+                    staleCount
                 )
             )
         }
@@ -934,12 +1057,23 @@ class ObjectTrackingEngine(
                     nowMs
                 )
             )
+            emit(
+                TrackingEventType.REACQUIRED,
+                nowMs,
+                track.id,
+                String.format(
+                    Locale.US,
+                    "gapMs=%d observations=%d",
+                    gapMs,
+                    track.observationCount
+                )
+            )
         }
 
         appendTrail(track)
     }
 
-    private fun applyMiss(track: Track) {
+    private fun applyMiss(track: Track, nowMs: Long) {
         track.missedObservations++
         track.consecutiveMissed++
         track.confidence = (track.confidence * 0.93f).coerceAtLeast(MIN_CONFIDENCE)
@@ -952,6 +1086,12 @@ class ObjectTrackingEngine(
                     track.id,
                     track.consecutiveMissed
                 )
+            )
+            emit(
+                TrackingEventType.COASTING,
+                nowMs,
+                track.id,
+                "missed=${track.consecutiveMissed}"
             )
         }
     }
@@ -1105,6 +1245,19 @@ class ObjectTrackingEngine(
                 det.centerY,
                 track.confidence,
                 nowMs
+            )
+        )
+        emit(
+            TrackingEventType.CREATED,
+            nowMs,
+            track.id,
+            String.format(
+                Locale.US,
+                "cx=%.3f cy=%.3f confidence=%.2f class=%s",
+                det.centerX,
+                det.centerY,
+                track.confidence,
+                det.label ?: UNKNOWN_CLASS_LABEL
             )
         )
         return track
@@ -1299,6 +1452,18 @@ class ObjectTrackingEngine(
             if (row > 0) assignment[row - 1] = j - 1
         }
     }
+
+    private fun emit(
+        type: TrackingEventType,
+        nowMs: Long,
+        trackId: Long? = null,
+        detail: String = ""
+    ) {
+        onEvent(TrackingEvent(type, nowMs, trackId, detail))
+    }
+
+    /** Tracker time for UI-thread actions that have no frame timestamp. */
+    private fun eventNowMs(): Long = if (lastUpdateMs == Long.MIN_VALUE) 0L else lastUpdateMs
 
     private companion object {
         const val MAX_TRACKS = 24

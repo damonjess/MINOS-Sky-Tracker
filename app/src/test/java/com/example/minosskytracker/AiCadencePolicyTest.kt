@@ -29,6 +29,19 @@ class AiCadencePolicyTest {
     }
 
     @Test
+    fun workNearMeasuredPhoneCostSettlesWithHeadroomInsteadOfMaxInterval() {
+        // Measured Xiaomi AI work in Phase 2D was 215-230 ms (prep + inference + decode).
+        // This work must not ratchet the interval to the 600 ms ceiling.
+        var interval = 250L
+        repeat(20) { interval = AiCadencePolicy.nextIntervalMs(interval, 225f) }
+        assertEquals(350L, interval)
+
+        var recovered = 600L
+        repeat(20) { recovered = AiCadencePolicy.nextIntervalMs(recovered, 225f) }
+        assertEquals(350L, recovered)
+    }
+
+    @Test
     fun measuredWorkSettlesAtSensibleCadence() {
         // 180 ms of AI work is typical on the Xiaomi phone. Starting from the slow
         // 600 ms interval, the policy must recover to about 300 ms (3.3 Hz).

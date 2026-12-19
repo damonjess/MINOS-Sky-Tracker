@@ -1,6 +1,7 @@
 package com.example.minosskytracker.motion
 
 import android.content.Context
+import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
@@ -11,6 +12,8 @@ import com.example.minosskytracker.ai.AiStatus
 import com.example.minosskytracker.ai.LetterboxTransform
 import com.example.minosskytracker.ai.YoloInputPreparer
 import com.example.minosskytracker.ai.YoloV8Detector
+import com.example.minosskytracker.field.FieldSample
+import com.example.minosskytracker.field.FieldTestLogger
 import com.example.minosskytracker.sky.ObservationMode
 import com.example.minosskytracker.sky.SkyObservationPolicy
 import com.example.minosskytracker.sky.SkyObservationTelemetry
@@ -18,6 +21,7 @@ import com.example.minosskytracker.tracking.ObjectTrackingEngine
 import com.example.minosskytracker.tracking.TargetLockOutcome
 import com.example.minosskytracker.tracking.TrackDetection
 import com.example.minosskytracker.tracking.TrackingFrameResult
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -40,8 +44,13 @@ class MotionAnalyzerController(context: Context) {
     private val appContext = context.applicationContext
     private val engine = MotionDetectionEngine()
     private val converter = CameraFrameConverter(160)
+    private val deviceDescription =
+        "${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE} " +
+            "(API ${Build.VERSION.SDK_INT}); model=$MODEL_ASSET input=$AI_INPUT_SIZE"
+    private val fieldLog = FieldTestLogger(appContext, deviceDescription)
     private val trackingEngine = ObjectTrackingEngine(
-        log = { message -> Log.d(TRACK_TAG, message) }
+        log = { message -> Log.d(TRACK_TAG, message) },
+        onEvent = { event -> fieldLog.onTrackingEvent(event) }
     )
     private val aiDetector = YoloV8Detector(
         context = appContext,
@@ -73,6 +82,10 @@ class MotionAnalyzerController(context: Context) {
     private var minIntervalMs = 80L
     private var avgProcessMs = 0f
     private var processedFrames = 0L
+    private var lastFieldSampleElapsedMs = 0L
+
+    @Volatile
+    private var fieldLogEnabled = true
 
     // AI state shared between the motion thread, the AI thread and the UI.
     @Volatile
@@ -87,6 +100,8 @@ class MotionAnalyzerController(context: Context) {
     private var aiDecodeMs = 0f
     @Volatile
     private var aiPrepMs = 0f
+    @Volatile
+    private var aiLatencyMs = 0L
     @Volatile
     private var aiFps = 0f
     @Volatile
@@ -183,9 +198,30 @@ class MotionAnalyzerController(context: Context) {
         if (observationMode == mode) return
         observationMode = mode
         trackingEngine.setObservationMode(mode)
+        fieldLog.setMode(mode)
         _uiState.update { it.copy(observationMode = mode) }
         Log.i(TAG, "observationMode=${mode.name}")
     }
+
+    /** Feed the real camera zoom ratio into the local field-test log. */
+    fun setCameraZoom(ratio: Float) {
+        fieldLog.setZoom(ratio)
+    }
+
+    /** Enable or disable local field-test CSV logging. */
+    fun setFieldLogEnabled(enabled: Boolean) {
+        if (fieldLogEnabled == enabled) return
+        fieldLogEnabled = enabled
+        if (enabled) {
+            if (_uiState.value.cameraActive) fieldLog.startSession(deviceDescription)
+        } else {
+            fieldLog.stopSession("logging_disabled")
+        }
+        Log.i(TAG, "fieldLog enabled=$enabled sessions=${fieldLog.sessionCount()}")
+    }
+
+    /** Build one CSV report from all stored field-test sessions, or null when empty. */
+    fun exportFieldReport(): File? = fieldLog.exportReport()
 
     /**
      * CAPTURE TARGET / RELEASE TARGET action. Called on the UI thread.
@@ -219,10 +255,15 @@ class MotionAnalyzerController(context: Context) {
         _uiState.update {
             it.copy(cameraActive = true, cameraError = null)
         }
-        Log.i(TAG, "Camera session active")
+        val fieldSession = if (fieldLogEnabled) fieldLog.startSession(deviceDescription) else null
+        Log.i(
+            TAG,
+            "Camera session active  fieldLog=${fieldSession ?: "OFF"} dir=${fieldLog.directory.absolutePath}"
+        )
     }
 
     fun onCameraStopped() {
+        fieldLog.stopSession("camera_stopped")
         trackingEngine.reset()
         pendingAiResult.set(null)
         lockLostLatch = null
@@ -247,6 +288,7 @@ class MotionAnalyzerController(context: Context) {
     }
 
     fun onCameraError(message: String) {
+        fieldLog.stopSession("camera_error")
         trackingEngine.reset()
         pendingAiResult.set(null)
         lockLostLatch = null
@@ -273,6 +315,7 @@ class MotionAnalyzerController(context: Context) {
 
     fun shutdown() {
         closed = true
+        fieldLog.close()
         executor.shutdown()
         try {
             aiExecutor.execute { aiDetector.close() }
@@ -389,6 +432,9 @@ class MotionAnalyzerController(context: Context) {
                         pending.frameAspect
                     )
                     lockLostFromUpdate = updated.lockLostTrackId
+                    if (fieldLogEnabled) {
+                        fieldLog.recordTracks(updated.tracks, pending.frameElapsedMs)
+                    }
                 } catch (error: Exception) {
                     Log.w(TAG, "Tracking update failed", error)
                 }
@@ -396,6 +442,7 @@ class MotionAnalyzerController(context: Context) {
             aiInferenceMs = pending.inferenceMs
             aiDecodeMs = pending.decodeMs
             aiPrepMs = pending.prepMs
+            aiLatencyMs = (now - pending.frameElapsedMs).coerceAtLeast(0L)
             aiDetectionCount = pending.rawDetectionCount
             aiFrames++
             aiTimestamps.addLast(pending.frameElapsedMs)
@@ -493,6 +540,45 @@ class MotionAnalyzerController(context: Context) {
             avgProcessMs * 0.85f + processMs * 0.15f
         }
         processedFrames++
+
+        // Phase 2E local field-test sample (CSV text only, no video).
+        if (fieldLogEnabled && now - lastFieldSampleElapsedMs >= FIELD_SAMPLE_INTERVAL_MS) {
+            lastFieldSampleElapsedMs = now
+            val pssKb = try {
+                Debug.getPss()
+            } catch (_: Exception) {
+                -1L
+            }
+            fieldLog.recordSample(
+                FieldSample(
+                    elapsedMs = now,
+                    aiInferMs = aiInferenceMs,
+                    aiDecodeMs = aiDecodeMs,
+                    aiPrepMs = aiPrepMs,
+                    aiLatencyMs = aiLatencyMs,
+                    aiFps = aiFps,
+                    aiIntervalMs = aiIntervalMs,
+                    motionFps = fps,
+                    avgProcessMs = avgProcessMs,
+                    pssKb = pssKb,
+                    cameraConfidence = result.stabilizationConfidence,
+                    globalMotionConfidence = result.globalMotionConfidence,
+                    lowConfidence = result.lowConfidence,
+                    imageReliable = result.stabilizationReliable &&
+                        !result.excessiveMotion && !result.lightingDisturbance,
+                    activeTracks = tracking.tracks.size,
+                    confirmedTargets = tracking.confirmedTargetCount,
+                    tentativeTracks = tracking.tentativeCount,
+                    coastingTracks = tracking.coastingCount,
+                    lostTracks = tracking.lostCount,
+                    aiDetections = aiDetectionCount,
+                    unclassifiedMotion = unclassified.size
+                )
+            )
+            if (tracking.tracks.isNotEmpty()) {
+                fieldLog.recordProjection(tracking.tracks, now)
+            }
+        }
 
         // Adapt the motion analysis rate to keep processing time well below the interval.
         if (processedFrames % 15L == 0L) {
@@ -727,6 +813,7 @@ class MotionAnalyzerController(context: Context) {
         const val TRACK_TAG = "MINOS_TRACK"
         const val AI_TAG = "MINOS_AI"
         const val LOCK_FRAME_FRESH_MS = 800L
+        const val FIELD_SAMPLE_INTERVAL_MS = 1000L
         const val MODEL_ASSET = "yolov8n.onnx"
         const val AI_INPUT_SIZE = 640
     }

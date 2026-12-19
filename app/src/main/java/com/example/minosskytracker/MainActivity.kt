@@ -1,6 +1,8 @@
 package com.example.minosskytracker
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.minosskytracker.ai.AiStatus
@@ -144,6 +147,10 @@ fun MinosHomeScreen() {
     var showMotionDiagnostics by remember {
         mutableStateOf(false)
     }
+    // Phase 2E local field-test CSV logging is ON by default.
+    var fieldLogEnabled by remember {
+        mutableStateOf(true)
+    }
     var nowElapsed by remember {
         mutableLongStateOf(SystemClock.elapsedRealtime())
     }
@@ -160,6 +167,10 @@ fun MinosHomeScreen() {
             delay(3500L)
             systemMessage = null
         }
+    }
+
+    LaunchedEffect(zoom.currentZoom, zoom.supported) {
+        controller.setCameraZoom(if (zoom.supported) zoom.currentZoom else 1f)
     }
 
     LaunchedEffect(motion.lockLostTrackId) {
@@ -636,6 +647,65 @@ fun MinosHomeScreen() {
 
         Text(
             text = "PHASE 2A MOTION BOXES  •  DIAGNOSTIC ONLY",
+            color = MutedGreen,
+            fontSize = 8.sp
+        )
+
+        Text(
+            text = "FIELD TEST LOGGING",
+            color = MutedGreen,
+            fontSize = 9.sp,
+            letterSpacing = 1.sp
+        )
+
+        ControlButton(
+            modifier = Modifier.fillMaxWidth(),
+            label = if (fieldLogEnabled) "FIELD LOG  •  ON" else "FIELD LOG  •  OFF",
+            primary = false
+        ) {
+            fieldLogEnabled = !fieldLogEnabled
+            controller.setFieldLogEnabled(fieldLogEnabled)
+            systemMessage = if (fieldLogEnabled) {
+                "FIELD LOG ENABLED  •  LOCAL CSV"
+            } else {
+                "FIELD LOG DISABLED"
+            }
+        }
+
+        ControlButton(
+            modifier = Modifier.fillMaxWidth(),
+            label = "EXPORT FIELD REPORT",
+            primary = false
+        ) {
+            val report = controller.exportFieldReport()
+            if (report == null) {
+                systemMessage = "NO FIELD LOG DATA TO EXPORT"
+            } else {
+                try {
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        report
+                    )
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/csv"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "MINOS field-test report")
+                        clipData = ClipData.newUri(context.contentResolver, "field report", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(
+                        Intent.createChooser(share, "Export MINOS field-test report")
+                    )
+                    systemMessage = "FIELD REPORT  •  ${report.name}"
+                } catch (error: Exception) {
+                    systemMessage = "EXPORT FAILED  •  ${error.javaClass.simpleName}"
+                }
+            }
+        }
+
+        Text(
+            text = "LOCAL CSV TEXT ONLY  •  NO VIDEO  •  NO UPLOAD",
             color = MutedGreen,
             fontSize = 8.sp
         )

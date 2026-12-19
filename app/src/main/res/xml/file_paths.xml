@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="field_tests_external" path="field_tests/" />
+    <files-path name="field_tests_internal" path="field_tests/" />
+</paths>

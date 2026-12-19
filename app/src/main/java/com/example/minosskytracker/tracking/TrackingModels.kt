@@ -57,6 +57,33 @@ enum class TrackStatus {
 /** One point of a target's observed movement history (normalised frame coordinates). */
 data class TrackPoint(val x: Float, val y: Float)
 
+/** Structured tracker event for the local Phase 2E field-test log. */
+enum class TrackingEventType(val csvName: String) {
+    CREATED("created"),
+    CONFIRMED("confirmed"),
+    DROPPED_TENTATIVE("dropped_tentative"),
+    COASTING("coasting"),
+    REACQUIRED("reacquired"),
+    LOST("lost"),
+    EXPIRED("expired"),
+    SUPPRESSED_DUPLICATE("suppressed_duplicate"),
+    LOCK_ACQUIRED("lock_acquired"),
+    LOCK_RELEASED("lock_released"),
+    LOCK_LOST("lock_lost"),
+    CAMERA_MOTION_SIGNIFICANT("camera_motion_significant"),
+    CAMERA_MOTION_SETTLED("camera_motion_settled"),
+    CAMERA_MOTION_RESET("camera_motion_reset"),
+    TRACKS_RESET("tracks_reset")
+}
+
+/** One tracker state change, stamped with tracker elapsed-realtime [nowMs]. */
+data class TrackingEvent(
+    val type: TrackingEventType,
+    val nowMs: Long,
+    val trackId: Long? = null,
+    val detail: String = ""
+)
+
 /**
  * Immutable snapshot of one tracked object for the UI and tests.
  *
